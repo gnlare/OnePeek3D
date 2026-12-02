@@ -11,6 +11,10 @@
 #include <objbase.h>
 #endif
 #include <GLFW/glfw3.h>
+#ifdef _WIN32
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#endif
 #include "ufbx.h"
 #include "stb_easy_font.h"
 
@@ -3035,6 +3039,14 @@ int main(int argc, char** argv) {
     if (!win) { glfwTerminate(); return 1; }
 #ifdef _WIN32
     {
+        HWND hwnd = glfwGetWin32Window(win);
+        if (hwnd) {
+            HINSTANCE hi = GetModuleHandleW(nullptr);
+            HICON bigIc = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED);
+            HICON smlIc = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
+            if (bigIc) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)bigIc);
+            if (smlIc) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)smlIc);
+        }
         HWND fg = GetForegroundWindow();
         POINT pt = {};
         GetCursorPos(&pt);

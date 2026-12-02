@@ -106,6 +106,10 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ResourceCompile Include="src\onepeek3d.rc" />
+    <Image Include="src\onepeek3d.ico" />
+  </ItemGroup>
+  <ItemGroup>
     <None Include="setup_deps.bat" />
     <None Include="setup_deps.ps1" />
   </ItemGroup>
