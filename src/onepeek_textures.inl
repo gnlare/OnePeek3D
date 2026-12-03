@@ -3,8 +3,8 @@ struct ImageRGBA { int w=0,h=0; std::vector<uint8_t> pixels; };
 static std::string extensionOf(const std::string& p){auto i=p.find_last_of('.');std::string s=i==std::string::npos?"":p.substr(i+1);for(auto& c:s)c=char(tolower((unsigned char)c));return s;}
 static bool imageSize(ImageRGBA& im,uint32_t w,uint32_t h,std::string& err){if(!w||!h||w>16384||h>16384||uint64_t(w)*h>67108864){err="Texture dimensions exceed 64M pixels / 16384 limit";return false;}im.w=int(w);im.h=int(h);im.pixels.resize(size_t(w)*h*4);return true;}
 static void color565(uint16_t v,uint8_t* p){p[0]=uint8_t(((v>>11)&31)*255/31);p[1]=uint8_t(((v>>5)&63)*255/63);p[2]=uint8_t((v&31)*255/31);p[3]=255;}
-static bool decodeDDS(const std::vector<char>& data,ImageRGBA& im,std::string& err){
-    const uint8_t* p=(const uint8_t*)data.data();size_t n=data.size()-1;if(n<128||le32(p)!=0x20534444||le32(p+4)!=124||le32(p+76)!=32){err="Invalid DDS header";return false;}
+static bool decodeDDS(const char* rawData,size_t rawSize,ImageRGBA& im,std::string& err){
+    const uint8_t* p=(const uint8_t*)rawData;size_t n=rawSize;if(n<128||le32(p)!=0x20534444||le32(p+4)!=124||le32(p+76)!=32){err="Invalid DDS header";return false;}
     uint32_t h=le32(p+12),w=le32(p+16),flags=le32(p+80),four=le32(p+84),bits=le32(p+88),pitch=le32(p+20),caps=le32(p+112);size_t off=128;int bc=0;
     if(caps&0x0020fe00){err="DDS cubemap/volume is not a 2D texture";return false;}
     if(flags&4){if(four==0x31545844)bc=1;else if(four==0x33545844)bc=2;else if(four==0x35545844)bc=3;else if(four==0x30315844){if(n<148){err="Truncated DX10 DDS";return false;}uint32_t fmt=le32(p+128);if(le32(p+132)!=3||le32(p+140)!=1||(le32(p+136)&4)){err="DDS array/cubemap not supported";return false;}off=148;if(fmt==71||fmt==72)bc=1;else if(fmt==74||fmt==75)bc=2;else if(fmt==77||fmt==78)bc=3;else{err="DDS DX10 format unsupported (BC1/2/3 supported)";return false;}}else{err="DDS compression unsupported (DXT1/3/5 supported)";return false;}}
@@ -53,7 +53,14 @@ static void clearTexture(){
 }
 static bool hasModelUVs(){for(auto& m:G.meshes)if(m.uvVbo||!m.uv.empty()||m.hasUV)return true;return false;}
 static bool ensureUVBuffers(){
-    if(hasVBO){for(auto& m:G.meshes){if(!m.hasUV||m.uvVbo||m.uv.empty()||(m.skinned&&!m.gpuSkinned))continue;GLuint b=0;pglGenBuffers(1,&b);pglBindBuffer(GL_ARRAY_BUFFER,b);pglBufferData(GL_ARRAY_BUFFER,ptrdiff_t(m.uv.size()*sizeof(m.uv[0])),m.uv.data(),GL_STATIC_DRAW);pglBindBuffer(GL_ARRAY_BUFFER,0);if(b&&glGetError()==GL_NO_ERROR){m.uvVbo=b;std::vector<std::array<float,2>>().swap(m.uv);}else{if(b)pglDeleteBuffers(1,&b);G.status="UV buffer upload failed";G.dirty=true;return false;}}}
+    for(auto& m:G.meshes){
+        if(!m.hasUV||m.projectUV||m.uvVbo)continue;
+        if(m.uv.empty())materializeFbxUV(m);
+        if(m.uv.empty()||!hasVBO||(m.skinned&&!m.gpuSkinned))continue;
+        GLuint b=0;pglGenBuffers(1,&b);pglBindBuffer(GL_ARRAY_BUFFER,b);pglBufferData(GL_ARRAY_BUFFER,ptrdiff_t(m.uv.size()*sizeof(m.uv[0])),m.uv.data(),GL_STATIC_DRAW);pglBindBuffer(GL_ARRAY_BUFFER,0);
+        if(b&&glGetError()==GL_NO_ERROR){m.uvVbo=b;std::vector<std::array<float,2>>().swap(m.uv);}
+        else{if(b)pglDeleteBuffers(1,&b);G.status="UV buffer upload failed";G.dirty=true;return false;}
+    }
     return true;
 }
 static bool createGLTextureRGBA(const ImageRGBA& im,GLuint& outTex){
@@ -62,7 +69,7 @@ static bool createGLTextureRGBA(const ImageRGBA& im,GLuint& outTex){
     outTex=tex;return true;
 }
 static bool decodeTextureFile(const std::string& path,ImageRGBA& im){
-    std::string err;bool ok=false;try{if(extensionOf(path)=="dds"){std::vector<char> data;if(readFile(path,data))ok=decodeDDS(data,im,err);else err="Cannot open DDS";}else{
+    std::string err;bool ok=false;try{if(extensionOf(path)=="dds"){RawBuffer data;if(readFile(path,data))ok=decodeDDS(data.data(),data.size()-1,im,err);else err="Cannot open DDS";}else{
 #ifdef _WIN32
     ok=decodeWIC(path,im,err);
 #else
@@ -82,8 +89,7 @@ static bool loadTextureFromMemory(const void* bytes,size_t size,const std::strin
     ImageRGBA im;std::string err;bool ok=false;
     try{
         if(extensionOf(name)=="dds"||(size>=4&&memcmp(bytes,"DDS ",4)==0)){
-            std::vector<char> data(size+1);memcpy(data.data(),bytes,size);data[size]=0;
-            ok=decodeDDS(data,im,err);
+            ok=decodeDDS((const char*)bytes,size,im,err);
         }else{
 #ifdef _WIN32
             ok=decodeWICMemory(bytes,size,im,err);
@@ -137,7 +143,7 @@ static bool tryLoadTexPaths(const std::string& baseDir,const std::string& raw){
     return !found.empty()&&loadTexture(found);
 }
 static bool autoLoadFromMTL(const std::string& mtlPath){
-    std::vector<char> data;if(!readFile(mtlPath,data))return false;
+    RawBuffer data;if(!readFile(mtlPath,data))return false;
     std::string mtlDir=dirOf(mtlPath),objDir=dirOf(G.modelPath);
     struct MtlMat { std::string kd, fallback; };
     std::unordered_map<std::string, MtlMat> mats;

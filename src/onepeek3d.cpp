@@ -9,6 +9,10 @@
 #include <commdlg.h>
 #include <wincodec.h>
 #include <objbase.h>
+#include <timeapi.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "winmm.lib")
+#endif
 #endif
 #include <GLFW/glfw3.h>
 #ifdef _WIN32
@@ -35,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -49,7 +54,31 @@ static const float FOV_DEG = 45.0f;
 static const float D2R = 3.14159265358979f / 180.0f;
 
 // ------------------------------------------------------------------ types
-struct Vtx { float p[3]; float n[3]; uint8_t c[4]; };
+struct Vtx { float p[3]; int8_t n[4]; uint8_t c[4]; };
+static_assert(sizeof(Vtx) == 20, "Vtx must be 20 bytes");
+
+struct RawBuffer {
+    std::unique_ptr<char[]> ptr;
+    size_t len = 0;
+    char* data() { return ptr.get(); }
+    const char* data() const { return ptr.get(); }
+    size_t size() const { return len; }
+    bool empty() const { return len == 0; }
+    char& operator[](size_t i) { return ptr[i]; }
+    const char& operator[](size_t i) const { return ptr[i]; }
+    bool alloc(size_t n) {
+        try {
+            ptr.reset(n ? new char[n] : nullptr); // default-initialized: skips zero-fill pass before fread
+            len = n;
+            return true;
+        }
+        catch (...) {
+            ptr.reset();
+            len = 0;
+            return false;
+        }
+    }
+};
 struct Inf { uint16_t b[4]; float w[4]; };
 struct Key {
     uint32_t a, b, c;
@@ -71,7 +100,7 @@ struct FlatKeyMap {
         size_t target = expected * 2;
         if (target < expected) target = expected;
         while (cap < target && cap < (1ULL << 30)) cap <<= 1;
-        slots.assign(cap, { {0, 0, 0}, 0xFFFFFFFFu });
+        slots.assign(cap, { { 0, 0, 0 }, 0xFFFFFFFFu });
         mask = cap - 1;
         count = 0;
     }
@@ -79,7 +108,7 @@ struct FlatKeyMap {
     void rehash() {
         std::vector<Slot> old = std::move(slots);
         size_t cap = old.size() * 2;
-        slots.assign(cap, { {0, 0, 0}, 0xFFFFFFFFu });
+        slots.assign(cap, { { 0, 0, 0 }, 0xFFFFFFFFu });
         mask = cap - 1;
         for (const auto& slot : old) {
             if (slot.val == 0xFFFFFFFFu) continue;
@@ -92,7 +121,7 @@ struct FlatKeyMap {
     bool findOrInsert(const Key& k, uint32_t newId, uint32_t& outId) {
         if (slots.empty()) init(1024);
         if ((count + 1) * 10 >= slots.size() * 7) rehash();
-        size_t i = KeyHash{}(k) & mask;
+        size_t i = KeyHash{}(k)&mask;
         while (slots[i].val != 0xFFFFFFFFu) {
             if (slots[i].k == k) { outId = slots[i].val; return false; }
             i = (i + 1) & mask;
@@ -118,6 +147,20 @@ static inline Normal3 normalizeNormal(Normal3 n) {
         return { n.x * inv, n.y * inv, n.z * inv };
     }
     return { 0.0f, 1.0f, 0.0f };
+}
+
+static inline void packNormal(float nx, float ny, float nz, int8_t out[4]) {
+    const float len2 = nx * nx + ny * ny + nz * nz;
+    if (len2 > 1.0e-30f && std::isfinite(len2)) {
+        const float inv = 127.0f / std::sqrt(len2);
+        out[0] = (int8_t)std::lrintf(std::clamp(nx * inv, -127.0f, 127.0f));
+        out[1] = (int8_t)std::lrintf(std::clamp(ny * inv, -127.0f, 127.0f));
+        out[2] = (int8_t)std::lrintf(std::clamp(nz * inv, -127.0f, 127.0f));
+    }
+    else {
+        out[0] = 0; out[1] = 0; out[2] = 0;
+    }
+    out[3] = 0;
 }
 
 // Run independent ranges on a bounded number of workers. The calling thread
@@ -147,7 +190,8 @@ static size_t parallelFor(size_t count, size_t minItemsPerWorker, Fn&& fn) {
             if (begin >= end) break;
             threads.emplace_back([&fn, begin, end]() { fn(begin, end); });
         }
-    } catch (...) {
+    }
+    catch (...) {
         for (std::thread& t : threads) if (t.joinable()) t.join();
         fn((size_t)0, count);
         return 1;
@@ -196,7 +240,8 @@ struct UfbxThreadPool {
             for (size_t i = 0; i < wanted; ++i) {
                 self->workers.emplace_back([self]() { self->workerLoop(); });
             }
-        } catch (...) {
+        }
+        catch (...) {
             // Thread creation failure is not fatal: run_fn() has a synchronous fallback.
             {
                 std::lock_guard<std::mutex> lock(self->mutex);
@@ -213,7 +258,7 @@ struct UfbxThreadPool {
     }
 
     static void runFn(void* user, ufbx_thread_pool_context ctx,
-                      uint32_t group, uint32_t startIndex, uint32_t count) {
+        uint32_t group, uint32_t startIndex, uint32_t count) {
         UfbxThreadPool* self = static_cast<UfbxThreadPool*>(user);
         if (!self || group >= UFBX_THREAD_GROUP_COUNT || self->workers.empty()) {
             for (uint32_t i = 0; i < count; ++i) {
@@ -233,7 +278,8 @@ struct UfbxThreadPool {
                 try {
                     self->queue.push_back(Task{ ctx, startIndex + queued, group });
                     ++self->pending[group];
-                } catch (...) {
+                }
+                catch (...) {
                     break;
                 }
             }
@@ -300,10 +346,10 @@ struct UfbxThreadPool {
 #define GL_STATIC_DRAW 0x88E4
 #endif
 
-typedef void (APIENTRY *PFNGLGENBUFFERSPROC)(GLsizei, GLuint*);
-typedef void (APIENTRY *PFNGLDELETEBUFFERSPROC)(GLsizei, const GLuint*);
-typedef void (APIENTRY *PFNGLBINDBUFFERPROC)(GLenum, GLuint);
-typedef void (APIENTRY *PFNGLBUFFERDATAPROC)(GLenum, ptrdiff_t, const void*, GLenum);
+typedef void (APIENTRY* PFNGLGENBUFFERSPROC)(GLsizei, GLuint*);
+typedef void (APIENTRY* PFNGLDELETEBUFFERSPROC)(GLsizei, const GLuint*);
+typedef void (APIENTRY* PFNGLBINDBUFFERPROC)(GLenum, GLuint);
+typedef void (APIENTRY* PFNGLBUFFERDATAPROC)(GLenum, ptrdiff_t, const void*, GLenum);
 
 static PFNGLGENBUFFERSPROC pglGenBuffers = nullptr;
 static PFNGLDELETEBUFFERSPROC pglDeleteBuffers = nullptr;
@@ -334,30 +380,30 @@ using GLchar = char;
 using GLintptrLocal = ptrdiff_t;
 using GLsizeiptrLocal = ptrdiff_t;
 
-typedef void (APIENTRY *PFNGLBUFFERSUBDATAPROC)(GLenum, GLintptrLocal, GLsizeiptrLocal, const void*);
-typedef void (APIENTRY *PFNGLBINDBUFFERBASEPROC)(GLenum, GLuint, GLuint);
-typedef GLuint (APIENTRY *PFNGLCREATESHADERPROC)(GLenum);
-typedef void (APIENTRY *PFNGLSHADERSOURCEPROC)(GLuint, GLsizei, const GLchar* const*, const GLint*);
-typedef void (APIENTRY *PFNGLCOMPILESHADERPROC)(GLuint);
-typedef void (APIENTRY *PFNGLGETSHADERIVPROC)(GLuint, GLenum, GLint*);
-typedef void (APIENTRY *PFNGLGETSHADERINFOLOGPROC)(GLuint, GLsizei, GLsizei*, GLchar*);
-typedef void (APIENTRY *PFNGLDELETESHADERPROC)(GLuint);
-typedef GLuint (APIENTRY *PFNGLCREATEPROGRAMPROC)(void);
-typedef void (APIENTRY *PFNGLATTACHSHADERPROC)(GLuint, GLuint);
-typedef void (APIENTRY *PFNGLBINDATTRIBLOCATIONPROC)(GLuint, GLuint, const GLchar*);
-typedef void (APIENTRY *PFNGLLINKPROGRAMPROC)(GLuint);
-typedef void (APIENTRY *PFNGLGETPROGRAMIVPROC)(GLuint, GLenum, GLint*);
-typedef void (APIENTRY *PFNGLGETPROGRAMINFOLOGPROC)(GLuint, GLsizei, GLsizei*, GLchar*);
-typedef void (APIENTRY *PFNGLDELETEPROGRAMPROC)(GLuint);
-typedef void (APIENTRY *PFNGLUSEPROGRAMPROC)(GLuint);
-typedef GLint (APIENTRY *PFNGLGETUNIFORMLOCATIONPROC)(GLuint, const GLchar*);
-typedef void (APIENTRY *PFNGLUNIFORMMATRIX4FVPROC)(GLint, GLsizei, GLboolean, const GLfloat*);
-typedef void (APIENTRY *PFNGLUNIFORMMATRIX3FVPROC)(GLint, GLsizei, GLboolean, const GLfloat*);
-typedef GLuint (APIENTRY *PFNGLGETUNIFORMBLOCKINDEXPROC)(GLuint, const GLchar*);
-typedef void (APIENTRY *PFNGLUNIFORMBLOCKBINDINGPROC)(GLuint, GLuint, GLuint);
-typedef void (APIENTRY *PFNGLENABLEVERTEXATTRIBARRAYPROC)(GLuint);
-typedef void (APIENTRY *PFNGLDISABLEVERTEXATTRIBARRAYPROC)(GLuint);
-typedef void (APIENTRY *PFNGLVERTEXATTRIBPOINTERPROC)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
+typedef void (APIENTRY* PFNGLBUFFERSUBDATAPROC)(GLenum, GLintptrLocal, GLsizeiptrLocal, const void*);
+typedef void (APIENTRY* PFNGLBINDBUFFERBASEPROC)(GLenum, GLuint, GLuint);
+typedef GLuint(APIENTRY* PFNGLCREATESHADERPROC)(GLenum);
+typedef void (APIENTRY* PFNGLSHADERSOURCEPROC)(GLuint, GLsizei, const GLchar* const*, const GLint*);
+typedef void (APIENTRY* PFNGLCOMPILESHADERPROC)(GLuint);
+typedef void (APIENTRY* PFNGLGETSHADERIVPROC)(GLuint, GLenum, GLint*);
+typedef void (APIENTRY* PFNGLGETSHADERINFOLOGPROC)(GLuint, GLsizei, GLsizei*, GLchar*);
+typedef void (APIENTRY* PFNGLDELETESHADERPROC)(GLuint);
+typedef GLuint(APIENTRY* PFNGLCREATEPROGRAMPROC)(void);
+typedef void (APIENTRY* PFNGLATTACHSHADERPROC)(GLuint, GLuint);
+typedef void (APIENTRY* PFNGLBINDATTRIBLOCATIONPROC)(GLuint, GLuint, const GLchar*);
+typedef void (APIENTRY* PFNGLLINKPROGRAMPROC)(GLuint);
+typedef void (APIENTRY* PFNGLGETPROGRAMIVPROC)(GLuint, GLenum, GLint*);
+typedef void (APIENTRY* PFNGLGETPROGRAMINFOLOGPROC)(GLuint, GLsizei, GLsizei*, GLchar*);
+typedef void (APIENTRY* PFNGLDELETEPROGRAMPROC)(GLuint);
+typedef void (APIENTRY* PFNGLUSEPROGRAMPROC)(GLuint);
+typedef GLint(APIENTRY* PFNGLGETUNIFORMLOCATIONPROC)(GLuint, const GLchar*);
+typedef void (APIENTRY* PFNGLUNIFORMMATRIX4FVPROC)(GLint, GLsizei, GLboolean, const GLfloat*);
+typedef void (APIENTRY* PFNGLUNIFORMMATRIX3FVPROC)(GLint, GLsizei, GLboolean, const GLfloat*);
+typedef GLuint(APIENTRY* PFNGLGETUNIFORMBLOCKINDEXPROC)(GLuint, const GLchar*);
+typedef void (APIENTRY* PFNGLUNIFORMBLOCKBINDINGPROC)(GLuint, GLuint, GLuint);
+typedef void (APIENTRY* PFNGLENABLEVERTEXATTRIBARRAYPROC)(GLuint);
+typedef void (APIENTRY* PFNGLDISABLEVERTEXATTRIBARRAYPROC)(GLuint);
+typedef void (APIENTRY* PFNGLVERTEXATTRIBPOINTERPROC)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
 
 static PFNGLBUFFERSUBDATAPROC pglBufferSubData = nullptr;
 static PFNGLBINDBUFFERBASEPROC pglBindBufferBase = nullptr;
@@ -388,8 +434,8 @@ static GLuint gSkinProgram = 0;
 static GLuint gSkinUbo = 0;
 static GLint gSkinMvpLoc = -1;
 static GLint gSkinNormalLoc = -1;
-static GLint gSkinTextureLoc = -1, gSkinTexturedLoc = -1;
-static void (APIENTRY *skinUniform1i)(GLint, GLint) = nullptr;
+static GLint gSkinTextureLoc = -1, gSkinTexturedLoc = -1, gSkinWireframeLoc = -1;
+static void (APIENTRY* skinUniform1i)(GLint, GLint) = nullptr;
 static bool gGpuSkinReady = false;
 static float gGpuBoneRows[GPU_BONE_ROWS * 4] = {};
 
@@ -514,8 +560,13 @@ in vec4 vColor;
 in vec2 vUV;
 uniform sampler2D uTexture;
 uniform int uTextured;
+uniform int uWireframe;
 out vec4 fragColor;
 void main() {
+    if (uWireframe != 0) {
+        fragColor = vec4(0.086, 0.098, 0.125, 1.0);
+        return;
+    }
     vec3 n = normalize(vNormal);
     float ndl = abs(dot(n, normalize(vec3(0.4, 0.7, 1.0))));
     float lighting = clamp(0.30 + 0.85 * ndl, 0.0, 1.0);
@@ -566,6 +617,7 @@ void main() {
     gSkinNormalLoc = pglGetUniformLocation(prog, "uNormalMatrix");
     gSkinTextureLoc = pglGetUniformLocation(prog, "uTexture");
     gSkinTexturedLoc = pglGetUniformLocation(prog, "uTextured");
+    gSkinWireframeLoc = pglGetUniformLocation(prog, "uWireframe");
     if (gSkinMvpLoc < 0 || gSkinNormalLoc < 0) {
         pglDeleteProgram(prog);
         return;
@@ -594,6 +646,7 @@ struct Mesh {
     std::vector<Vtx> v;
     std::vector<uint32_t> idx;
     std::vector<std::array<float, 2>> uv;
+    std::vector<uint32_t> fbxTriCorners; // retained only for polygon FBX meshes with UVs until UVs materialize
     GLuint uvVbo = 0;
     GLuint tex = 0;
     std::string matName;
@@ -612,6 +665,8 @@ struct Mesh {
     std::vector<Vtx> out;       // skinned output (world space)
     GLuint list = 0;
     GLuint vbo = 0, ibo = 0, skinVbo = 0;
+    GLuint ubo = 0;                 // per-mesh bone matrices (GPU skinning)
+    std::vector<float> uboShadow;   // what is currently stored in ubo; upload only when boneM differs
     size_t idxCount = 0;  // number of indices for indexed meshes
     size_t drawCount = 0; // vertices for non-indexed meshes, otherwise indices
     Mesh() { ident(nodeM); }
@@ -641,8 +696,9 @@ struct State {
     std::vector<Anim> anims;
     int curAnim = -1;
     bool playing = false, timelineVisible = false, scrubbing = false, resumeAfterScrub = false;
-    bool bottomPivot = false;
-    bool optAutoTexture = false, optShowArmature = true, optBottomCenter = false;
+    bool bottomPivot = true;
+    bool optAutoTexture = false, optShowArmature = true, optBottomCenter = true, optSaveWinSize = false;
+    int savedWinW = 1024, savedWinH = 768;
     bool showOptions = false;
     float bottom[3] = {}, pivot[3] = {}, boundsMin[3] = {}, boundsMax[3] = {};
     GLuint manualTexture = 0;
@@ -655,7 +711,7 @@ struct State {
     bool isGltf = false;
     double animTime = 0, lastT = 0, fps = 30, animSpeed = 1.0;
     int lastFrame = -1;
-    bool showArm = true, showHelp = false, listOpen = false, dirty = true;
+    bool showArm = true, showEdges = false, showHelp = false, listOpen = false, dirty = true;
     int infoMode = 0; // 0: hidden, 1: k/m compact, 2: full numbers
     bool fontInitDone = false;
     bool rotating = false, panning = false;
@@ -681,19 +737,19 @@ static FILE* openRB(const std::string& u8) {
 #endif
 }
 
-// reads whole file; appends one trailing '\0' (not counted in size-1)
-static bool readFile(const std::string& path, std::vector<char>& out) {
+// reads whole file into an uninitialized buffer; appends one trailing '\0' (not counted in size-1)
+static bool readFile(const std::string& path, RawBuffer& out) {
     FILE* f = openRB(path);
     if (!f) return false;
 #ifdef _WIN32
-    if(_fseeki64(f,0,SEEK_END)!=0){fclose(f);return false;}
-    auto sz=_ftelli64(f);
-    _fseeki64(f,0,SEEK_SET);
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    auto sz = _ftelli64(f);
+    _fseeki64(f, 0, SEEK_SET);
 #else
-    fseek(f,0,SEEK_END);auto sz=ftell(f);fseek(f,0,SEEK_SET);
+    fseek(f, 0, SEEK_END); auto sz = ftell(f); fseek(f, 0, SEEK_SET);
 #endif
-    if (sz < 0 || uint64_t(sz)>=SIZE_MAX) { fclose(f); return false; }
-    try {out.resize((size_t)sz + 1);}catch(...){fclose(f);return false;}
+    if (sz < 0 || uint64_t(sz) >= SIZE_MAX) { fclose(f); return false; }
+    if (!out.alloc((size_t)sz + 1)) { fclose(f); return false; }
     size_t rd = sz ? fread(out.data(), 1, (size_t)sz, f) : 0;
     fclose(f);
     out[(size_t)sz] = 0;
@@ -746,7 +802,7 @@ static void skinMesh(Mesh& m) {
             nz += w * (M[2] * s.n[0] + M[5] * s.n[1] + M[8] * s.n[2]);
         }
         d.p[0] = px; d.p[1] = py; d.p[2] = pz;
-        d.n[0] = nx; d.n[1] = ny; d.n[2] = nz;
+        packNormal(nx, ny, nz, d.n);
     }
 }
 
@@ -763,7 +819,8 @@ static void applyPose(const ufbx_scene* s) {
                     ufbx_matrix I = {};
                     I.cols[0].x = 1; I.cols[1].y = 1; I.cols[2].z = 1;
                     toM12(I, o);
-                } else {
+                }
+                else {
                     ufbx_matrix w = ufbx_matrix_mul(&s->nodes.data[m.boneNode[i]]->node_to_world, &m.g2b[i]);
                     toM12(w, o);
                 }
@@ -771,7 +828,8 @@ static void applyPose(const ufbx_scene* s) {
             toM12(nd->geometry_to_world, &m.boneM[nb * 12]);
             toGL(nd->geometry_to_world, m.nodeM);
             if (!m.gpuSkinned) skinMesh(m);
-        } else {
+        }
+        else {
             toGL(nd->geometry_to_world, m.nodeM);
         }
     }
@@ -783,20 +841,82 @@ static void applyPose(const ufbx_scene* s) {
     }
 }
 
+// ---- Pose cache. Evaluating a pose (ufbx_evaluate_scene / glTF sampling) is the main CPU cost of playback.
+// Every evaluated frame is stored once and replayed from memory afterwards (loops, scrubbing, replays).
+static std::vector<std::vector<std::vector<float>>> gPoseCache;   // [clip][frame] -> flattened pose
+static size_t gPoseCacheBytes = 0;
+static const size_t POSE_CACHE_LIMIT = 128u * 1024u * 1024u;
+static const int POSE_CACHE_MAX_FRAMES = 200000;
+
+static size_t poseFloatCount() {
+    size_t n = G.bonePos.size();
+    for (const auto& m : G.meshes) {
+        if (m.nodeId < 0) continue;
+        n += 16;
+        if (m.skinned) n += m.boneM.size();
+    }
+    return n;
+}
+static void savePose(std::vector<float>& out) {
+    out.resize(poseFloatCount());
+    if (out.empty()) return;
+    float* p = out.data();
+    for (const auto& m : G.meshes) {
+        if (m.nodeId < 0) continue;
+        std::memcpy(p, m.nodeM, 16 * sizeof(float)); p += 16;
+        if (m.skinned && !m.boneM.empty()) { std::memcpy(p, m.boneM.data(), m.boneM.size() * sizeof(float)); p += m.boneM.size(); }
+    }
+    if (!G.bonePos.empty()) std::memcpy(p, G.bonePos.data(), G.bonePos.size() * sizeof(float));
+}
+static void restorePose(const std::vector<float>& in) {
+    if (in.empty()) return;
+    const float* p = in.data();
+    for (auto& m : G.meshes) {
+        if (m.nodeId < 0) continue;
+        std::memcpy(m.nodeM, p, 16 * sizeof(float)); p += 16;
+        if (m.skinned) {
+            if (!m.boneM.empty()) { std::memcpy(m.boneM.data(), p, m.boneM.size() * sizeof(float)); p += m.boneM.size(); }
+            if (!m.gpuSkinned) skinMesh(m);
+        }
+    }
+    if (!G.bonePos.empty()) std::memcpy(G.bonePos.data(), p, G.bonePos.size() * sizeof(float));
+}
+static void clearPoseCache() { gPoseCache.clear(); gPoseCacheBytes = 0; }
+
 namespace gltf_fast { static void evaluate(int clip, double time); }
 static void updateAnim() {
     if (G.curAnim < 0 || (!G.scene && !G.isGltf)) return;
     const Anim& a = G.anims[G.curAnim];
-    int frame = (int)std::floor(std::fmod(std::max(0.0,G.animTime), double(a.frames)/G.fps) * G.fps + 1e-6);
-    frame = std::clamp(frame, 0, a.frames-1);
+    int frame = (int)std::floor(std::fmod(std::max(0.0, G.animTime), double(a.frames) / G.fps) * G.fps + 1e-6);
+    frame = std::clamp(frame, 0, a.frames - 1);
     if (frame < 0) frame = 0;
     if (frame == G.lastFrame) return;
     G.lastFrame = frame;
+
+    // replay from the pose cache when this frame was evaluated before
+    std::vector<float>* slot = nullptr;
+    if (a.frames > 0 && a.frames <= POSE_CACHE_MAX_FRAMES) {
+        if (gPoseCache.size() != G.anims.size()) { gPoseCache.assign(G.anims.size(), std::vector<std::vector<float>>()); gPoseCacheBytes = 0; }
+        auto& clip = gPoseCache[(size_t)G.curAnim];
+        if (clip.size() != (size_t)a.frames) clip.assign((size_t)a.frames, std::vector<float>());
+        slot = &clip[(size_t)frame];
+        if (!slot->empty() && slot->size() == poseFloatCount()) {
+            restorePose(*slot);
+            G.dirty = true;
+            return;
+        }
+    }
+
     double t = std::min(a.t1, a.t0 + frame / G.fps);
-    if (G.isGltf) gltf_fast::evaluate(G.curAnim,t);
+    bool evaluated = false;
+    if (G.isGltf) { gltf_fast::evaluate(G.curAnim, t); evaluated = true; }
     else {
         ufbx_scene* es = ufbx_evaluate_scene(G.scene, a.anim, t, nullptr, nullptr);
-        if (es) { applyPose(es); ufbx_free_scene(es); }
+        if (es) { applyPose(es); ufbx_free_scene(es); evaluated = true; }
+    }
+    if (evaluated && slot) {
+        const size_t bytes = poseFloatCount() * sizeof(float);
+        if (gPoseCacheBytes + bytes <= POSE_CACHE_LIMIT) { savePose(*slot); gPoseCacheBytes += bytes; }
     }
     G.dirty = true;
 }
@@ -813,17 +933,17 @@ static void setAnim(int i) {
 
 // ------------------------------------------------------------------ drawing helpers
 static void drawVerts(const Vtx* v, const uint32_t* idx, size_t indexCount,
-                      bool nonIndexed = false, size_t vertexCount = 0, const float* uv = nullptr, bool textured = false) {
+    bool nonIndexed = false, size_t vertexCount = 0, const float* uv = nullptr, bool textured = false) {
     if (!v) return;
     const size_t count = nonIndexed ? vertexCount : indexCount;
     if (count == 0 || count > (size_t)INT32_MAX) return;
     glEnableClientState(GL_VERTEX_ARRAY);
     glEnableClientState(GL_NORMAL_ARRAY);
-    if (textured) { glDisableClientState(GL_COLOR_ARRAY); glColor4ub(255,255,255,255); }
+    if (textured) { glDisableClientState(GL_COLOR_ARRAY); glColor4ub(255, 255, 255, 255); }
     else glEnableClientState(GL_COLOR_ARRAY);
-    if (uv) { glEnableClientState(GL_TEXTURE_COORD_ARRAY); glTexCoordPointer(2,GL_FLOAT,0,uv); }
+    if (uv) { glEnableClientState(GL_TEXTURE_COORD_ARRAY); glTexCoordPointer(2, GL_FLOAT, 0, uv); }
     glVertexPointer(3, GL_FLOAT, sizeof(Vtx), v->p);
-    glNormalPointer(GL_FLOAT, sizeof(Vtx), v->n);
+    glNormalPointer(GL_BYTE, sizeof(Vtx), v->n);
     glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vtx), v->c);
     if (nonIndexed) glDrawArrays(GL_TRIANGLES, 0, (GLsizei)count);
     else if (idx) glDrawElements(GL_TRIANGLES, (GLsizei)count, GL_UNSIGNED_INT, idx);
@@ -904,8 +1024,8 @@ static void initFont() {
     if (!malgunPath.empty() && GetFileAttributesW(malgunPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
         if (AddFontResourceExW(malgunPath.c_str(), FR_PRIVATE, 0) > 0) F.addedFontPath = malgunPath;
         F.hfont = CreateFontW(-F.pxHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Malgun Gothic");
+            DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Malgun Gothic");
     }
     if (!F.hfont) {
         NONCLIENTMETRICSW ncm = {};
@@ -966,7 +1086,7 @@ static const Glyph* getGlyph(uint32_t cp) {
     Glyph g;
 #ifdef _WIN32
     GLYPHMETRICS gm = {};
-    MAT2 mat = { {0, 1}, {0, 0}, {0, 0}, {0, 1} };
+    MAT2 mat = { { 0, 1 },{ 0, 0 },{ 0, 0 },{ 0, 1 } };
     UINT ucp = (cp <= 0xFFFFu) ? (UINT)cp : (UINT)'?';
     DWORD sz = GetGlyphOutlineW(F.hdc, ucp, GGO_GRAY8_BITMAP, &gm, 0, nullptr, &mat);
     if (sz == GDI_ERROR) {
@@ -1093,7 +1213,7 @@ static std::string formatCount(size_t n, bool compact) {
 }
 
 // ------------------------------------------------------------------ UI layout (bottom-right animation selector)
-struct UIL { float bx, by, bw, bh, sy, sh, ih, ly, tx,ty,tw,th; int vis; };
+struct UIL { float bx, by, bw, bh, sy, sh, ih, ly, tx, ty, tw, th; int vis; };
 static UIL L;
 
 static void calcUI(int fw, int fh) {
@@ -1105,8 +1225,8 @@ static void calcUI(int fw, int fh) {
     int maxVis = (int)((L.sy - M) / L.ih);
     L.vis = std::max(0, std::min({ (int)G.anims.size(), maxVis, 24 }));
     L.ly = L.sy - L.vis * L.ih - 2 * S;
-    L.tx=M;L.ty=L.by;L.tw=std::max(1.f,L.bx-2*M);L.th=L.bh;
-    if(L.tw<100*S){L.tw=std::max(1.f,fw-2*M);L.ty=L.sy-20*S; if(G.listOpen)L.ty=L.ly-20*S;}
+    L.tx = M; L.ty = L.by; L.tw = std::max(1.f, L.bx - 2 * M); L.th = L.bh;
+    if (L.tw < 100 * S) { L.tw = std::max(1.f, fw - 2 * M); L.ty = L.sy - 20 * S; if (G.listOpen)L.ty = L.ly - 20 * S; }
 }
 static bool inR(double px, double py, float x, float y, float w, float h) {
     return px >= x && px < x + w && py >= y && py < y + h;
@@ -1150,7 +1270,7 @@ static void logLoadProfile(const char* formatName) {
 }
 
 // ------------------------------------------------------------------ model building
-static bool loadFBX(const std::vector<char>& data, std::string& err) {
+static bool loadFBX(const RawBuffer& data, std::string& err) {
     const auto fbxParseBegin = LoadClock::now();
 
     // ufbx 0.23.1: use its public thread-pool callbacks for eligible compressed
@@ -1292,7 +1412,8 @@ static bool loadFBX(const std::vector<char>& data, std::string& err) {
         size_t triangleCount = 0;
         if (allTriangleFaces) {
             triangleCount = mesh->num_faces;
-        } else {
+        }
+        else {
             // General polygon path. Store only corner references and source face
             // ids; the common triangle path above avoids these temporary arrays.
             std::vector<uint32_t> tri(std::max<size_t>(mesh->max_face_triangles, 1) * 3);
@@ -1307,7 +1428,8 @@ static bool loadFBX(const std::vector<char>& data, std::string& err) {
                     tri[1] = (uint32_t)(face.index_begin + 1);
                     tri[2] = (uint32_t)(face.index_begin + 2);
                     nt = 1;
-                } else {
+                }
+                else {
                     nt = ufbx_triangulate_face(tri.data(), tri.size(), mesh, face);
                 }
                 for (uint32_t t = 0; t < nt; ++t) {
@@ -1348,17 +1470,17 @@ static bool loadFBX(const std::vector<char>& data, std::string& err) {
         std::vector<Normal3> flatFaceNormals;
         auto triangleFaceIndex = [&](size_t ti) -> size_t {
             return allTriangleFaces ? ti : (size_t)triFaces[ti];
-        };
+            };
         auto triangleCornerIndex = [&](size_t ti, uint32_t k) -> uint32_t {
             if (allTriangleFaces) {
                 return (uint32_t)(mesh->faces.data[ti].index_begin + k);
             }
             return triCorners[ti * 3 + k];
-        };
+            };
         auto faceIsSmooth = [&](size_t fi) -> bool {
             return !(mesh->face_smoothing.data && mesh->face_smoothing.count > fi) ||
                 mesh->face_smoothing.data[fi] != 0;
-        };
+            };
         const auto normalGenBegin = LoadClock::now();
         if (needCustomNormals) {
             const size_t positionCount = mesh->vertex_position.values.count;
@@ -1418,7 +1540,7 @@ static bool loadFBX(const std::vector<char>& data, std::string& err) {
                     const size_t fi = triangleFaceIndex(ti);
                     if (!faceIsSmooth(fi) && hasHardFaces) flatFaceNormals[ti] = normalizeNormal(fn);
                 }
-            });
+                });
             diagNormalWorkers = std::max(diagNormalWorkers, faceNormalWorkers);
             diagMeshBuildWorkers = std::max(diagMeshBuildWorkers, faceNormalWorkers);
 
@@ -1430,7 +1552,7 @@ static bool loadFBX(const std::vector<char>& data, std::string& err) {
                     }
                     positionNormals[pi] = normalizeNormal(sum);
                 }
-            });
+                });
             diagNormalWorkers = std::max(diagNormalWorkers, normalWorkers);
             diagMeshBuildWorkers = std::max(diagMeshBuildWorkers, normalWorkers);
             diagGeneratedNormalMeshes++;
@@ -1442,9 +1564,13 @@ static bool loadFBX(const std::vector<char>& data, std::string& err) {
         m.v.resize(cornerCount);
         if (skin) m.inf.resize(cornerCount);
 
+        // Defer UV array allocation/extraction until a texture is actually loaded (auto-texture or T key).
+        if (mesh->vertex_uv.exists && mesh->vertex_uv.indices.data && mesh->vertex_uv.values.data) {
+            m.hasUV = true;
+            if (!allTriangleFaces) m.fbxTriCorners = triCorners;
+        }
         // Expand each triangle corner directly into the final vertex stream.
         // No FlatKeyMap, no welding pass and no element/index buffer are needed.
-        if (mesh->vertex_uv.exists && mesh->vertex_uv.indices.data && mesh->vertex_uv.values.data) m.uv.resize(cornerCount);
         const auto vertexExpandBegin = LoadClock::now();
         const size_t fillWorkers = parallelFor(cornerCount, 32768, [&](size_t begin, size_t end) {
             for (size_t ci = begin; ci < end; ++ci) {
@@ -1463,7 +1589,7 @@ static bool loadFBX(const std::vector<char>& data, std::string& err) {
                     const uint32_t nIdx = mesh->vertex_normal.indices.data[corner];
                     if (nIdx != UFBX_NO_INDEX && nIdx < mesh->vertex_normal.values.count) {
                         const ufbx_vec3& n = mesh->vertex_normal.values.data[nIdx];
-                        v.n[0] = (float)n.x; v.n[1] = (float)n.y; v.n[2] = (float)n.z;
+                        packNormal((float)n.x, (float)n.y, (float)n.z, v.n);
                         gotNormal = true;
                     }
                 }
@@ -1472,19 +1598,16 @@ static bool loadFBX(const std::vector<char>& data, std::string& err) {
                     Normal3 n = smooth ? positionNormals[pi] :
                         (flatFaceNormals.empty() ? Normal3{ 0, 1, 0 } : flatFaceNormals[ti]);
                     if (n.x == 0 && n.y == 0 && n.z == 0) n = { 0, 1, 0 };
-                    v.n[0] = n.x; v.n[1] = n.y; v.n[2] = n.z;
-                } else if (!gotNormal) {
-                    v.n[0] = 0; v.n[1] = 1; v.n[2] = 0;
+                    packNormal(n.x, n.y, n.z, v.n);
+                }
+                else if (!gotNormal) {
+                    packNormal(0.0f, 1.0f, 0.0f, v.n);
                 }
 
                 uint32_t mi = (fi < mesh->face_material.count) ? mesh->face_material.data[fi] : 0xFFFFFFFFu;
                 if (mi >= mesh->materials.count) mi = (uint32_t)mesh->materials.count;
                 std::memcpy(v.c, &matCol[mi], 4);
                 m.v[ci] = v;
-                if (!m.uv.empty() && corner < mesh->vertex_uv.indices.count) {
-                    uint32_t ui=mesh->vertex_uv.indices.data[corner];
-                    if (ui < mesh->vertex_uv.values.count) { const auto& uv=mesh->vertex_uv.values.data[ui]; m.uv[ci]={(float)uv.x,(float)uv.y}; }
-                }
 
                 if (skin) {
                     Inf f{};
@@ -1506,14 +1629,15 @@ static bool loadFBX(const std::vector<char>& data, std::string& err) {
                     if (sum > 0.0f) {
                         const float invSum = 1.0f / sum;
                         for (int q = 0; q < cnt; ++q) f.w[q] *= invSum;
-                    } else {
+                    }
+                    else {
                         f.b[0] = extra;
                         f.w[0] = 1.0f;
                     }
                     m.inf[ci] = f;
                 }
             }
-        });
+            });
         diagVertexExpandMs += loadElapsedMs(vertexExpandBegin, LoadClock::now());
         diagVertexWorkers = std::max(diagVertexWorkers, fillWorkers);
         diagMeshBuildWorkers = std::max(diagMeshBuildWorkers, fillWorkers);
@@ -1558,7 +1682,7 @@ static bool loadFBX(const std::vector<char>& data, std::string& err) {
         a.name = st->name.data ? std::string(st->name.data, st->name.length) : std::string();
         if (a.name.empty()) a.name = "Animation " + std::to_string(G.anims.size() + 1);
         a.t0 = st->time_begin; a.t1 = st->time_end; a.anim = st->anim;
-        a.frames = std::max(1, (int)std::min(double(INT32_MAX-1),std::ceil(d * G.fps)+1));
+        a.frames = std::max(1, (int)std::min(double(INT32_MAX - 1), std::ceil(d * G.fps) + 1));
         G.anims.push_back(a);
     }
     applyPose(sc);
@@ -1592,19 +1716,52 @@ static bool loadFBX(const std::vector<char>& data, std::string& err) {
     return true;
 }
 
+// Materialize per-corner UVs for an FBX mesh on demand (when T or auto-texture is triggered).
+static void materializeFbxUV(Mesh& m) {
+    if (!m.hasUV || m.projectUV || !m.uv.empty() || m.uvVbo) return;
+    if (!G.scene || m.nodeId < 0 || (size_t)m.nodeId >= G.scene->nodes.count) return;
+    const ufbx_node* nd = G.scene->nodes.data[m.nodeId];
+    if (!nd || !nd->mesh) return;
+    const ufbx_mesh* mesh = nd->mesh;
+    if (!mesh->vertex_uv.exists || !mesh->vertex_uv.indices.data || !mesh->vertex_uv.values.data) return;
+    const size_t cornerCount = m.drawCount;
+    if (cornerCount == 0) return;
+    const bool useTriCorners = !m.fbxTriCorners.empty();
+    if (useTriCorners && m.fbxTriCorners.size() < cornerCount) return;
+
+    m.uv.assign(cornerCount, std::array<float, 2>{ 0.0f, 0.0f });
+    parallelFor(cornerCount, 32768, [&](size_t begin, size_t end) {
+        for (size_t ci = begin; ci < end; ++ci) {
+            const uint32_t corner = useTriCorners
+                ? m.fbxTriCorners[ci]
+                : (uint32_t)(mesh->faces.data[ci / 3].index_begin + (uint32_t)(ci % 3));
+            if (corner < mesh->vertex_uv.indices.count) {
+                const uint32_t ui = mesh->vertex_uv.indices.data[corner];
+                if (ui < mesh->vertex_uv.values.count) {
+                    const auto& uv = mesh->vertex_uv.values.data[ui];
+                    m.uv[ci] = { (float)uv.x, (float)uv.y };
+                }
+            }
+        }
+        });
+    std::vector<uint32_t>().swap(m.fbxTriCorners);
+}
+
 // ---- OBJ
 static inline void skipWs(const char*& p) { while (*p == ' ' || *p == '\t' || *p == '\r') ++p; }
 static inline bool isDigit(char c) { return c >= '0' && c <= '9'; }
 static float parseF(const char*& p) {
     skipWs(p);
     bool neg = false;
-    if (*p == '-') { neg = true; ++p; } else if (*p == '+') ++p;
+    if (*p == '-') { neg = true; ++p; }
+    else if (*p == '+') ++p;
     double v = 0;
     while (isDigit(*p)) { v = v * 10 + (*p - '0'); ++p; }
     if (*p == '.') { ++p; double f = 0.1; while (isDigit(*p)) { v += (*p - '0') * f; f *= 0.1; ++p; } }
     if (*p == 'e' || *p == 'E') {
         ++p; bool en = false;
-        if (*p == '-') { en = true; ++p; } else if (*p == '+') ++p;
+        if (*p == '-') { en = true; ++p; }
+        else if (*p == '+') ++p;
         int e = 0; while (isDigit(*p)) { e = e * 10 + (*p - '0'); ++p; }
         v *= std::pow(10.0, en ? -e : e);
     }
@@ -1621,10 +1778,10 @@ static bool parseIdx(const char*& p, int count, int& out) {
     return true;
 }
 
-static bool loadOBJ(const std::vector<char>& data, std::string& err) {
+static bool loadOBJ(const RawBuffer& data, std::string& err) {
     const auto objBegin = LoadClock::now();
     std::vector<float> P, N;
-    std::vector<std::array<float,2>> UV;
+    std::vector<std::array<float, 2>> UV;
     size_t estV = std::max<size_t>(data.size() / 48, 64);
     P.reserve(estV * 3);
     N.reserve(estV * 3);
@@ -1637,40 +1794,40 @@ static bool loadOBJ(const std::vector<char>& data, std::string& err) {
     const uint8_t col[4] = { 184, 188, 200, 255 };
     int nT = 0;
 
-    auto addUV = [&](Mesh& m, int ti) { if (!UV.empty()) { if (m.uv.size()+1<m.v.size()) m.uv.resize(m.v.size()-1); m.uv.push_back(ti>=0 && size_t(ti)<UV.size()?UV[ti]:std::array<float,2>{0,0}); } };
+    auto addUV = [&](Mesh& m, int ti) { if (!UV.empty()) { if (m.uv.size() + 1 < m.v.size()) m.uv.resize(m.v.size() - 1); m.uv.push_back(ti >= 0 && size_t(ti) < UV.size() ? UV[ti] : std::array<float, 2>{ 0,0 }); } };
     auto vert = [&](int vi, int ni, int ti) -> uint32_t {
         Mesh& m = matMeshes[curMat];
         FlatKeyMap& map = matMaps[curMat];
         if (map.slots.empty()) map.init(std::max<size_t>(P.size() / 3, 64));
         uint32_t id;
-        if (map.findOrInsert(Key{ (uint32_t)vi, (uint32_t)ni, uint32_t(ti+1) }, (uint32_t)m.v.size(), id)) {
+        if (map.findOrInsert(Key{ (uint32_t)vi, (uint32_t)ni, uint32_t(ti + 1) }, (uint32_t)m.v.size(), id)) {
             Vtx v;
             memcpy(v.p, &P[(size_t)vi * 3], 12);
-            memcpy(v.n, &N[(size_t)ni * 3], 12);
+            const float* vn = &N[(size_t)ni * 3];
+            packNormal(vn[0], vn[1], vn[2], v.n);
             memcpy(v.c, col, 4);
             m.v.push_back(v); addUV(m, ti);
         }
         return id;
-    };
+        };
     auto flat = [&](int a, int b, int c, int ta, int tb, int tc) {
         Mesh& m = matMeshes[curMat];
         const float* pa = &P[(size_t)a * 3]; const float* pb = &P[(size_t)b * 3]; const float* pc = &P[(size_t)c * 3];
         float e1[3] = { pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2] };
         float e2[3] = { pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2] };
-        float n[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
-        float l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-        if (l > 0) { n[0] /= l; n[1] /= l; n[2] /= l; }
+        int8_t packedN[4];
+        packNormal(e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0], packedN);
         const int ids[3] = { a, b, c };
-        const int tex[3] = {ta,tb,tc};
+        const int tex[3] = { ta,tb,tc };
         for (int i = 0; i < 3; i++) {
             Vtx v;
             memcpy(v.p, &P[(size_t)ids[i] * 3], 12);
-            memcpy(v.n, n, 12);
+            memcpy(v.n, packedN, 4);
             memcpy(v.c, col, 4);
             m.idx.push_back((uint32_t)m.v.size());
             m.v.push_back(v); addUV(m, tex[i]);
         }
-    };
+        };
 
     struct FV { int v, n, t; };
     std::vector<FV> fv;
@@ -1683,12 +1840,15 @@ static bool loadOBJ(const std::vector<char>& data, std::string& err) {
                 p += 1;
                 float x = parseF(p), y = parseF(p), z = parseF(p);
                 P.push_back(x); P.push_back(y); P.push_back(z);
-            } else if (p[1] == 'n') {
+            }
+            else if (p[1] == 'n') {
                 p += 2;
                 float x = parseF(p), y = parseF(p), z = parseF(p);
                 N.push_back(x); N.push_back(y); N.push_back(z);
-            } else if (p[1] == 't') { p+=2; float u=parseF(p), v=parseF(p); UV.push_back({u,v}); ++nT; }
-        } else if (*p == 'f' && (p[1] == ' ' || p[1] == '\t')) {
+            }
+            else if (p[1] == 't') { p += 2; float u = parseF(p), v = parseF(p); UV.push_back({ u,v }); ++nT; }
+        }
+        else if (*p == 'f' && (p[1] == ' ' || p[1] == '\t')) {
             p += 1;
             fv.clear();
             int nP = (int)(P.size() / 3), nN = (int)(N.size() / 3);
@@ -1704,7 +1864,7 @@ static bool loadOBJ(const std::vector<char>& data, std::string& err) {
                 }
                 if (vi < 0 || vi >= nP) { vi = -1; }
                 if (ni >= nN) ni = -1;
-                if(t<0||t>=nT)t=-1;
+                if (t < 0 || t >= nT)t = -1;
                 fv.push_back({ vi, ni, t });
             }
             bool ok = fv.size() >= 3;
@@ -1717,10 +1877,12 @@ static bool loadOBJ(const std::vector<char>& data, std::string& err) {
                         cm.idx.push_back(vert(a.v, a.n, a.t));
                         cm.idx.push_back(vert(b.v, b.n, b.t));
                         cm.idx.push_back(vert(c.v, c.n, c.t));
-                    } else flat(a.v, b.v, c.v, a.t,b.t,c.t);
+                    }
+                    else flat(a.v, b.v, c.v, a.t, b.t, c.t);
                 }
             }
-        } else if (_strnicmp(p, "usemtl", 6) == 0 && (p[6] == ' ' || p[6] == '\t')) {
+        }
+        else if (_strnicmp(p, "usemtl", 6) == 0 && (p[6] == ' ' || p[6] == '\t')) {
             p += 6;
             skipWs(p);
             const char* s = p;
@@ -1731,11 +1893,13 @@ static bool loadOBJ(const std::vector<char>& data, std::string& err) {
                 auto it = matIdxMap.find(mn);
                 if (it != matIdxMap.end()) {
                     curMat = it->second;
-                } else if (matMeshes.size() == 1 && matMeshes[0].idx.empty() && matMeshes[0].matName.empty()) {
+                }
+                else if (matMeshes.size() == 1 && matMeshes[0].idx.empty() && matMeshes[0].matName.empty()) {
                     matMeshes[0].matName = mn;
                     matIdxMap[mn] = 0;
                     curMat = 0;
-                } else {
+                }
+                else {
                     curMat = matMeshes.size();
                     matMeshes.emplace_back();
                     matMaps.emplace_back();
@@ -1743,7 +1907,8 @@ static bool loadOBJ(const std::vector<char>& data, std::string& err) {
                     matIdxMap[mn] = curMat;
                 }
             }
-        } else if (_strnicmp(p, "mtllib", 6) == 0 && (p[6] == ' ' || p[6] == '\t')) {
+        }
+        else if (_strnicmp(p, "mtllib", 6) == 0 && (p[6] == ' ' || p[6] == '\t')) {
             p += 6;
             skipWs(p);
             const char* s = p;
@@ -1795,15 +1960,18 @@ static void saveConfig() {
     f = fopen(configPath().c_str(), "wb");
 #endif
     if (!f) return;
-    fprintf(f, "auto_load_texture=%d\nshow_armature=%d\nbottom_center=%d\n",
-            G.optAutoTexture ? 1 : 0,
-            G.optShowArmature ? 1 : 0,
-            G.optBottomCenter ? 1 : 0);
+    fprintf(f, "auto_load_texture=%d\nshow_armature=%d\nbottom_center=%d\nsave_window_size=%d\nwindow_width=%d\nwindow_height=%d\n",
+        G.optAutoTexture ? 1 : 0,
+        G.optShowArmature ? 1 : 0,
+        G.optBottomCenter ? 1 : 0,
+        G.optSaveWinSize ? 1 : 0,
+        G.savedWinW,
+        G.savedWinH);
     fclose(f);
 }
 
 static void loadConfig() {
-    std::vector<char> data;
+    RawBuffer data;
     if (!readFile(configPath(), data)) return;
     const char* p = data.data();
     while (*p) {
@@ -1818,6 +1986,9 @@ static void loadConfig() {
             if (k == "auto_load_texture") G.optAutoTexture = on;
             else if (k == "show_armature") G.optShowArmature = on;
             else if (k == "bottom_center") G.optBottomCenter = on;
+            else if (k == "save_window_size") G.optSaveWinSize = on;
+            else if (k == "window_width") G.savedWinW = std::clamp(std::atoi(v.c_str()), 320, 8192);
+            else if (k == "window_height") G.savedWinH = std::clamp(std::atoi(v.c_str()), 240, 8192);
         }
         p = *nl ? nl + 1 : nl;
     }
@@ -1826,7 +1997,7 @@ static void loadConfig() {
 }
 
 // ------------------------------------------------------------------ model lifecycle
-static void clearModel() {
+static void clearModel(bool syncFree = false) {
     for (auto& m : G.meshes) {
         if (m.list) glDeleteLists(m.list, 1);
         if (hasVBO) {
@@ -1834,47 +2005,96 @@ static void clearModel() {
             if (m.ibo) pglDeleteBuffers(1, &m.ibo);
             if (m.skinVbo) pglDeleteBuffers(1, &m.skinVbo);
             if (m.uvVbo) pglDeleteBuffers(1, &m.uvVbo);
+            if (m.ubo) pglDeleteBuffers(1, &m.ubo);
         }
     }
+    clearPoseCache();
     clearTexture();
-    gltf_fast::clear(); G.isGltf=false;
+    gltf_fast::clear(); G.isGltf = false;
     G.modelPath.clear(); G.modelExt.clear(); G.objMtllib.clear();
     G.modelTexHints.clear(); G.embeddedTexData.clear(); G.embeddedTexName.clear();
-    G.timelineVisible=G.scrubbing=G.resumeAfterScrub=false;
+    G.timelineVisible = G.scrubbing = G.resumeAfterScrub = false;
     G.meshes.clear();
-    if (G.scene) { ufbx_free_scene(G.scene); G.scene = nullptr; }
+    if (G.scene) {
+        // releasing a large parsed scene takes tens of ms; do it on a worker thread (synchronously at shutdown)
+        ufbx_scene* old = G.scene;
+        G.scene = nullptr;
+        if (syncFree) ufbx_free_scene(old);
+        else {
+            try { std::thread([old]() { ufbx_free_scene(old); }).detach(); }
+            catch (...) { ufbx_free_scene(old); }
+        }
+    }
     G.boneNode.clear(); G.bonePos.clear(); G.boneSeg.clear();
     G.anims.clear();
     G.curAnim = -1; G.playing = false; G.lastFrame = -1; G.animTime = 0;
     G.listOpen = false; G.listScroll = 0;
     G.tris = G.verts = 0;
-    for(int i=0;i<3;++i) G.bottom[i]=G.pivot[i]=G.boundsMin[i]=G.boundsMax[i]=0;
+    for (int i = 0; i < 3; ++i) G.bottom[i] = G.pivot[i] = G.boundsMin[i] = G.boundsMax[i] = 0;
 }
 
-static void fitView(bool initialBounds=false);
+static void fitView(bool initialBounds = false);
 static void finalizeModel() {
     // Bottom-center of initial world-space mesh bounds; original coordinates are retained.
-    float mn[3]={1e30f,1e30f,1e30f}, mx[3]={-1e30f,-1e30f,-1e30f};
-    auto expand=[&](float x,float y,float z){float p[3]={x,y,z};for(int j=0;j<3;++j){mn[j]=std::min(mn[j],p[j]);mx[j]=std::max(mx[j],p[j]);}};
-    for(auto& m:G.meshes) {
-        const bool worldCPU=m.skinned&&!m.gpuSkinned;
-        const auto& vs=worldCPU?m.out:m.v;
-        if(vs.empty())continue;
-        float lo[3]={1e30f,1e30f,1e30f},hi[3]={-1e30f,-1e30f,-1e30f};
-        const float* M=m.nodeM;
-        bool diagonal=M[1]==0&&M[2]==0&&M[4]==0&&M[6]==0&&M[8]==0&&M[9]==0;
-        for(const auto& v:vs){for(int j=0;j<3;++j){lo[j]=std::min(lo[j],v.p[j]);hi[j]=std::max(hi[j],v.p[j]);}
-            if(!worldCPU&&!diagonal)expand(M[0]*v.p[0]+M[4]*v.p[1]+M[8]*v.p[2]+M[12],M[1]*v.p[0]+M[5]*v.p[1]+M[9]*v.p[2]+M[13],M[2]*v.p[0]+M[6]*v.p[1]+M[10]*v.p[2]+M[14]);}
-        memcpy(m.lo,lo,sizeof(lo));memcpy(m.hi,hi,sizeof(hi));m.hasBounds=true;
-        if(worldCPU||diagonal)for(int k=0;k<8;++k){float x=(k&1)?hi[0]:lo[0],y=(k&2)?hi[1]:lo[1],z=(k&4)?hi[2]:lo[2];if(worldCPU)expand(x,y,z);else expand(M[0]*x+M[12],M[5]*y+M[13],M[10]*z+M[14]);}
-
+    float mn[3] = { 1e30f,1e30f,1e30f }, mx[3] = { -1e30f,-1e30f,-1e30f };
+    auto expand = [&](float x, float y, float z) {float p[3] = { x,y,z }; for (int j = 0; j < 3; ++j) { mn[j] = std::min(mn[j], p[j]); mx[j] = std::max(mx[j], p[j]); }};
+    for (auto& m : G.meshes) {
+        const bool worldCPU = m.skinned && !m.gpuSkinned;
+        const auto& vs = worldCPU ? m.out : m.v;
+        if (vs.empty())continue;
+        const float* M = m.nodeM;
+        const bool diagonal = M[1] == 0 && M[2] == 0 && M[4] == 0 && M[6] == 0 && M[8] == 0 && M[9] == 0;
+        const bool needXform = !worldCPU && !diagonal;
+        float lo[3] = { 1e30f,1e30f,1e30f }, hi[3] = { -1e30f,-1e30f,-1e30f };
+        float tlo[3] = { 1e30f,1e30f,1e30f }, thi[3] = { -1e30f,-1e30f,-1e30f };   // bounds of the transformed vertices
+        std::mutex mergeMu;
+        const ufbx_mesh* um = (!worldCPU && G.scene && m.nodeId >= 0 && (size_t)m.nodeId < G.scene->nodes.count)
+            ? G.scene->nodes.data[m.nodeId]->mesh : nullptr;
+        if (um && um->vertex_position.exists && um->vertex_position.values.data && um->vertex_position.values.count > 0) {
+            // Use unique FBX control-point positions (~5-6x fewer than expanded triangle corners) in parallel.
+            const ufbx_vec3* pts = um->vertex_position.values.data;
+            const size_t nPts = um->vertex_position.values.count;
+            parallelFor(nPts, 32768, [&](size_t begin, size_t end) {
+                float llo[3] = { 1e30f,1e30f,1e30f }, lhi[3] = { -1e30f,-1e30f,-1e30f };
+                float tl[3] = { 1e30f,1e30f,1e30f }, th[3] = { -1e30f,-1e30f,-1e30f };
+                for (size_t i = begin; i < end; ++i) {
+                    const float p[3] = { (float)pts[i].x,(float)pts[i].y,(float)pts[i].z };
+                    for (int j = 0; j < 3; ++j) { llo[j] = std::min(llo[j], p[j]); lhi[j] = std::max(lhi[j], p[j]); }
+                    if (needXform) {
+                        const float q[3] = { M[0] * p[0] + M[4] * p[1] + M[8] * p[2] + M[12],M[1] * p[0] + M[5] * p[1] + M[9] * p[2] + M[13],M[2] * p[0] + M[6] * p[1] + M[10] * p[2] + M[14] };
+                        for (int j = 0; j < 3; ++j) { tl[j] = std::min(tl[j], q[j]); th[j] = std::max(th[j], q[j]); }
+                    }
+                }
+                std::lock_guard<std::mutex> lock(mergeMu);
+                for (int j = 0; j < 3; ++j) { lo[j] = std::min(lo[j], llo[j]); hi[j] = std::max(hi[j], lhi[j]); tlo[j] = std::min(tlo[j], tl[j]); thi[j] = std::max(thi[j], th[j]); }
+                });
+        }
+        else {
+            parallelFor(vs.size(), 65536, [&](size_t begin, size_t end) {
+                float llo[3] = { 1e30f,1e30f,1e30f }, lhi[3] = { -1e30f,-1e30f,-1e30f };
+                float tl[3] = { 1e30f,1e30f,1e30f }, th[3] = { -1e30f,-1e30f,-1e30f };
+                for (size_t i = begin; i < end; ++i) {
+                    const float* p = vs[i].p;
+                    for (int j = 0; j < 3; ++j) { llo[j] = std::min(llo[j], p[j]); lhi[j] = std::max(lhi[j], p[j]); }
+                    if (needXform) {
+                        const float q[3] = { M[0] * p[0] + M[4] * p[1] + M[8] * p[2] + M[12],M[1] * p[0] + M[5] * p[1] + M[9] * p[2] + M[13],M[2] * p[0] + M[6] * p[1] + M[10] * p[2] + M[14] };
+                        for (int j = 0; j < 3; ++j) { tl[j] = std::min(tl[j], q[j]); th[j] = std::max(th[j], q[j]); }
+                    }
+                }
+                std::lock_guard<std::mutex> lock(mergeMu);
+                for (int j = 0; j < 3; ++j) { lo[j] = std::min(lo[j], llo[j]); hi[j] = std::max(hi[j], lhi[j]); tlo[j] = std::min(tlo[j], tl[j]); thi[j] = std::max(thi[j], th[j]); }
+                });
+        }
+        memcpy(m.lo, lo, sizeof(lo)); memcpy(m.hi, hi, sizeof(hi)); m.hasBounds = true;
+        if (needXform) { expand(tlo[0], tlo[1], tlo[2]); expand(thi[0], thi[1], thi[2]); }
+        else for (int k = 0; k < 8; ++k) { float x = (k & 1) ? hi[0] : lo[0], y = (k & 2) ? hi[1] : lo[1], z = (k & 4) ? hi[2] : lo[2]; if (worldCPU)expand(x, y, z); else expand(M[0] * x + M[12], M[5] * y + M[13], M[10] * z + M[14]); }
     }
-    if(mn[0]<=mx[0]){memcpy(G.boundsMin,mn,sizeof(mn));memcpy(G.boundsMax,mx,sizeof(mx));G.bottom[0]=0.5f*(mn[0]+mx[0]);G.bottom[1]=mn[1];G.bottom[2]=0.5f*(mn[2]+mx[2]);}
-    G.bottomPivot=G.optBottomCenter;
-    if(G.bottomPivot)memcpy(G.pivot,G.bottom,sizeof(G.pivot));else memset(G.pivot,0,sizeof(G.pivot));
-    G.showArm=G.optShowArmature;
+    if (mn[0] <= mx[0]) { memcpy(G.boundsMin, mn, sizeof(mn)); memcpy(G.boundsMax, mx, sizeof(mx)); G.bottom[0] = 0.5f * (mn[0] + mx[0]); G.bottom[1] = mn[1]; G.bottom[2] = 0.5f * (mn[2] + mx[2]); }
+    G.bottomPivot = G.optBottomCenter;
+    if (G.bottomPivot)memcpy(G.pivot, G.bottom, sizeof(G.pivot)); else memset(G.pivot, 0, sizeof(G.pivot));
+    G.showArm = G.optShowArmature;
     // Retain UVs separately. Upload their VBO only when T actually loads a texture.
-    for(auto& m:G.meshes)m.hasUV=m.projectUV||(!m.uv.empty()&&m.uv.size()==m.v.size());
+    for (auto& m : G.meshes)m.hasUV = m.hasUV || m.projectUV || (!m.uv.empty() && m.uv.size() == m.v.size());
 
     // Upload GPU-skinned meshes (base vertices + skin attributes + indices).
     // Bone matrices are streamed separately each draw; vertices never return
@@ -1886,6 +2106,12 @@ static void finalizeModel() {
         pglGenBuffers(1, &m.vbo);
         if (!m.nonIndexed) pglGenBuffers(1, &m.ibo);
         pglGenBuffers(1, &m.skinVbo);
+        pglGenBuffers(1, &m.ubo);
+        if (m.ubo) {
+            pglBindBuffer(GL_UNIFORM_BUFFER_, m.ubo);
+            pglBufferData(GL_UNIFORM_BUFFER_, (ptrdiff_t)(GPU_BONE_ROWS * 4 * sizeof(float)), nullptr, GL_DYNAMIC_DRAW_);
+            pglBindBuffer(GL_UNIFORM_BUFFER_, 0);
+        }
         pglBindBuffer(GL_ARRAY_BUFFER, m.vbo);
         pglBufferData(GL_ARRAY_BUFFER, (ptrdiff_t)(m.v.size() * sizeof(Vtx)), m.v.data(), GL_STATIC_DRAW);
         if (!m.nonIndexed) {
@@ -1918,20 +2144,22 @@ static void finalizeModel() {
             }
             pglBindBuffer(GL_ARRAY_BUFFER, 0);
             pglBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-        } else {
+        }
+        else {
+            if (m.hasUV && !m.projectUV && m.uv.empty()) materializeFbxUV(m);
             m.list = glGenLists(1);
             glNewList(m.list, GL_COMPILE);
-            drawVerts(m.v.data(), m.idx.data(), m.idx.size(), m.nonIndexed, m.drawCount, m.uv.empty()?nullptr:m.uv[0].data());
+            drawVerts(m.v.data(), m.idx.data(), m.idx.size(), m.nonIndexed, m.drawCount, m.uv.empty() ? nullptr : m.uv[0].data());
             glEndList();
         }
         std::vector<Vtx>().swap(m.v);
         std::vector<uint32_t>().swap(m.idx);
     }
     G.defCam = Cam();
-    G.cam=G.defCam;
-    fitView(true); G.defCam=G.cam; G.prevCam=G.cam; G.lastNum=-1;
+    G.cam = G.defCam;
+    fitView(true); G.defCam = G.cam; G.prevCam = G.cam; G.lastNum = -1;
     // Clip metadata is already available; do not evaluate a frame until playback/scrub starts.
-    if (!G.anims.empty()) { G.playing=false; G.curAnim=0; G.lastFrame=-1; }
+    if (!G.anims.empty()) { G.playing = false; G.curAnim = 0; G.lastFrame = -1; }
     if (G.optAutoTexture) autoLoadTexture(true);
     G.dirty = true;
 }
@@ -1945,7 +2173,7 @@ static void loadFile(const std::string& path) {
     if (ext != "fbx" && ext != "obj" && ext != "stl" && ext != "gltf" && ext != "glb") { G.status = "Unsupported format: ." + ascii(ext.c_str()); G.dirty = true; return; }
 
     const auto readBegin = LoadClock::now();
-    std::vector<char> data;
+    RawBuffer data;
     if (!readFile(path, data)) { G.status = "Cannot open file"; G.dirty = true; return; }
     GLoadProfile.fileReadMs = loadElapsedMs(readBegin, LoadClock::now());
 
@@ -1958,12 +2186,13 @@ static void loadFile(const std::string& path) {
     G.modelExt = ext;
 
     std::string err;
-    bool ok=false;
+    bool ok = false;
     try {
-        if(ext=="fbx") ok=loadFBX(data,err);
-        else if(ext=="obj") ok=loadOBJ(data,err);
-        else { const auto begin=LoadClock::now(); if(ext=="stl")ok=loadSTL(data,err);else {G.isGltf=true;ok=gltf_fast::load(data,path,err);} GLoadProfile.meshBuildMs=loadElapsedMs(begin,LoadClock::now()); }
-    } catch(const std::exception& e){err=e.what();}
+        if (ext == "fbx") ok = loadFBX(data, err);
+        else if (ext == "obj") ok = loadOBJ(data, err);
+        else { const auto begin = LoadClock::now(); if (ext == "stl")ok = loadSTL(data, err); else { G.isGltf = true; ok = gltf_fast::load(data, path, err); } GLoadProfile.meshBuildMs = loadElapsedMs(begin, LoadClock::now()); }
+    }
+    catch (const std::exception& e) { err = e.what(); }
     size_t s = path.find_last_of("/\\");
     std::string name = path.substr(s == std::string::npos ? 0 : s + 1);
     if (!ok) { clearModel(); G.status = err; G.fileName.clear(); glfwSetWindowTitle(G.win, "OnePeek 3D"); G.dirty = true; logLoadProfile(ext.c_str()); return; }
@@ -2028,7 +2257,7 @@ static void drawGizmo(int w, int h) {
     float yaw = G.cam.yaw * D2R, pit = G.cam.pitch * D2R;
     float cyw = cosf(-yaw), syw = sinf(-yaw), cp = cosf(pit), sp = sinf(pit);
     struct A { float x, y, z; uint8_t r, g, b; const char* n; float sx, sy, sz; };
-    A ax[3] = { { 1, 0, 0, 230, 70, 70, "X" }, { 0, 1, 0, 110, 200, 70, "Y" }, { 0, 0, 1, 70, 120, 230, "Z" } };
+    A ax[3] = { { 1, 0, 0, 230, 70, 70, "X" },{ 0, 1, 0, 110, 200, 70, "Y" },{ 0, 0, 1, 70, 120, 230, "Z" } };
     for (auto& a : ax) {
         float x1 = a.x * cyw + a.z * syw;
         float z1 = -a.x * syw + a.z * cyw;
@@ -2067,6 +2296,7 @@ static void drawHelp(int w, int h) {
         { "T",            "Load texture" },
         { "Shift+T",      "Clear texture" },
         { "Shift+A",      "Toggle armature" },
+        { "E",            "Toggle wireframe edges" },
         { "I",            "Cycle info display" },
         { "F2",           "Toggle FXAA" },
         { "Space",        "Play / Pause animation" },
@@ -2079,7 +2309,7 @@ static void drawHelp(int w, int h) {
         { "/",            "Reset speed (1.0x)" },
         { "O",            "Options" },
         { "~",            "Toggle this help" },
-        { "H",            "Toggle this help" },
+        { "F1",           "Toggle this help" },
     };
     const int n = (int)(sizeof(rows) / sizeof(rows[0]));
     float S = G.S, pad = 12 * S, lh = 12 * S, gap = 18 * S;
@@ -2102,7 +2332,7 @@ static void drawHelp(int w, int h) {
     }
 }
 
-struct OptL { float x, y, w, h, pad, lh, rowW, rowY[3]; };
+struct OptL { float x, y, w, h, pad, lh, rowW, rowY[4]; };
 static OptL OL;
 
 static void calcOptUI(int w, int h) {
@@ -2110,13 +2340,13 @@ static void calcOptUI(int w, int h) {
     OL.pad = 12 * S;
     OL.lh = 18 * S;
     float mw = std::max(textW("[x] Auto-load texture"), textW("Click to toggle   O / Esc : close"));
-    mw = std::max(mw, textW("[x] Bottom center"));
+    mw = std::max(mw, textW("[x] Save window size"));
     OL.rowW = mw + 8 * S;
     OL.w = OL.rowW + OL.pad * 2;
-    OL.h = OL.pad * 2 + OL.lh * 5.2f;
+    OL.h = OL.pad * 2 + OL.lh * 6.2f;
     OL.x = (w - OL.w) * 0.5f;
     OL.y = (h - OL.h) * 0.5f;
-    for (int i = 0; i < 3; ++i) OL.rowY[i] = OL.y + OL.pad + (i + 1.3f) * OL.lh;
+    for (int i = 0; i < 4; ++i) OL.rowY[i] = OL.y + OL.pad + (i + 1.3f) * OL.lh;
 }
 
 static void drawOptions(int w, int h) {
@@ -2124,9 +2354,9 @@ static void drawOptions(int w, int h) {
     float S = G.S;
     rectFill(OL.x, OL.y, OL.w, OL.h, 15, 16, 20, 235);
     drawText(OL.x + OL.pad, OL.y + OL.pad, "OPTIONS", 255, 200, 90);
-    const char* labels[3] = { "Auto-load texture", "Show armature", "Bottom center" };
-    const bool vals[3] = { G.optAutoTexture, G.optShowArmature, G.optBottomCenter };
-    for (int i = 0; i < 3; ++i) {
+    const char* labels[4] = { "Auto-load texture", "Show armature", "Bottom center", "Save window size" };
+    const bool vals[4] = { G.optAutoTexture, G.optShowArmature, G.optBottomCenter, G.optSaveWinSize };
+    for (int i = 0; i < 4; ++i) {
         float rx = OL.x + OL.pad, ry = OL.rowY[i];
         if (inR(G.mx, G.my, rx, ry, OL.rowW, OL.lh)) rectFill(rx, ry, OL.rowW, OL.lh, 55, 62, 78, 220);
         std::string txt = std::string(vals[i] ? "[x] " : "[ ] ") + labels[i];
@@ -2152,25 +2382,23 @@ static void multiplyMat4ColumnMajor(GLfloat out[16], const GLfloat a[16], const 
 // Build the inverse-transpose of the upper-left 3x3 model-view matrix.
 // This avoids relying on GL_NORMAL_MATRIX, which is not declared by some
 // legacy Windows OpenGL headers (the OpenGL 1.1 gl.h shipped with Windows).
-static void getNormalMatrixFromModelView(GLfloat out[9]) {
-    GLfloat mv[16] = {};
-    glGetFloatv(GL_MODELVIEW_MATRIX, mv);
+static void normalMatrixFromMV(const GLfloat* mv, GLfloat out[9]) {
 
     // OpenGL matrices are column-major. Name the upper-left 3x3 by row/column.
-    const double a00 = mv[0],  a01 = mv[4],  a02 = mv[8];
-    const double a10 = mv[1],  a11 = mv[5],  a12 = mv[9];
-    const double a20 = mv[2],  a21 = mv[6],  a22 = mv[10];
+    const double a00 = mv[0], a01 = mv[4], a02 = mv[8];
+    const double a10 = mv[1], a11 = mv[5], a12 = mv[9];
+    const double a20 = mv[2], a21 = mv[6], a22 = mv[10];
 
     // Cofactor matrix = inverse-transpose(A) * determinant(A).
-    const double c00 =  a11 * a22 - a12 * a21;
-    const double c01 =  a12 * a20 - a10 * a22;
-    const double c02 =  a10 * a21 - a11 * a20;
-    const double c10 =  a02 * a21 - a01 * a22;
-    const double c11 =  a00 * a22 - a02 * a20;
-    const double c12 =  a01 * a20 - a00 * a21;
-    const double c20 =  a01 * a12 - a02 * a11;
-    const double c21 =  a02 * a10 - a00 * a12;
-    const double c22 =  a00 * a11 - a01 * a10;
+    const double c00 = a11 * a22 - a12 * a21;
+    const double c01 = a12 * a20 - a10 * a22;
+    const double c02 = a10 * a21 - a11 * a20;
+    const double c10 = a02 * a21 - a01 * a22;
+    const double c11 = a00 * a22 - a02 * a20;
+    const double c12 = a01 * a20 - a00 * a21;
+    const double c20 = a01 * a12 - a02 * a11;
+    const double c21 = a02 * a10 - a00 * a12;
+    const double c22 = a00 * a11 - a01 * a10;
 
     const double det = a00 * c00 + a01 * c01 + a02 * c02;
     if (std::fabs(det) < 1.0e-20) {
@@ -2194,54 +2422,84 @@ static void getNormalMatrixFromModelView(GLfloat out[9]) {
     out[8] = (GLfloat)(c22 * invDet);
 }
 
-static void drawGpuSkinnedMesh(Mesh& m) {
+// The camera is known on the CPU, so the matrices are built here once per frame instead of reading them back
+// with glGetFloatv for every skinned mesh (readbacks can stall the driver). Mirrors render()'s GL matrix setup:
+//   projection = glFrustum / glOrtho,  modelview = T(px,py,-dist) * Rx(pitch) * Ry(-yaw) * T(-pivot)
+static GLfloat gSkinMvp[16] = {};
+static GLfloat gSkinNormal[9] = {};
+
+static void mat4Translate(float* o, float x, float y, float z) { ident(o); o[12] = x; o[13] = y; o[14] = z; }
+static void mat4RotateX(float* o, float deg) { const float r = deg * D2R, c = cosf(r), s = sinf(r); ident(o); o[5] = c; o[6] = s; o[9] = -s; o[10] = c; }
+static void mat4RotateY(float* o, float deg) { const float r = deg * D2R, c = cosf(r), s = sinf(r); ident(o); o[0] = c; o[2] = -s; o[8] = s; o[10] = c; }
+
+static void computeSkinFrameMatrices(const Cam& c, float zn, float zf, float th, float asp) {
+    GLfloat P[16] = {};
+    if (c.ortho) {
+        const float hh = c.dist * th, hw = hh * asp;
+        P[0] = 1.f / hw; P[5] = 1.f / hh; P[10] = -1.f / zf; P[15] = 1.f;
+    }
+    else {
+        const float t = zn * th, r = t * asp;
+        P[0] = zn / r; P[5] = zn / t; P[10] = -(zf + zn) / (zf - zn); P[11] = -1.f; P[14] = -2.f * zf * zn / (zf - zn);
+    }
+    GLfloat T1[16], RX[16], RY[16], T2[16], A[16], B[16], MV[16];
+    mat4Translate(T1, c.px, c.py, -c.dist);
+    mat4RotateX(RX, c.pitch);
+    mat4RotateY(RY, -c.yaw);
+    mat4Translate(T2, -G.pivot[0], -G.pivot[1], -G.pivot[2]);
+    multiplyMat4ColumnMajor(A, T1, RX);
+    multiplyMat4ColumnMajor(B, A, RY);
+    multiplyMat4ColumnMajor(MV, B, T2);
+    multiplyMat4ColumnMajor(gSkinMvp, P, MV);
+    normalMatrixFromMV(MV, gSkinNormal);
+}
+
+static void drawGpuSkinnedMesh(Mesh& m, bool wireframe = false) {
     if (!gGpuSkinReady || !m.gpuSkinned || !m.vbo || (!m.nonIndexed && !m.ibo) || !m.skinVbo) return;
     const size_t boneCount = m.boneM.size() / 12;
     if (boneCount == 0 || boneCount > MAX_GPU_BONES) return;
 
-    // Convert the existing 3-column + translation matrices into three vec4
-    // rows per bone, matching the shader's std140 block.
-    for (size_t b = 0; b < boneCount; ++b) {
-        const float* M = m.boneM.data() + b * 12;
-        float* R = gGpuBoneRows + b * 12;
-        R[0] = M[0]; R[1] = M[3]; R[2] = M[6]; R[3] = M[9];
-        R[4] = M[1]; R[5] = M[4]; R[6] = M[7]; R[7] = M[10];
-        R[8] = M[2]; R[9] = M[5]; R[10] = M[8]; R[11] = M[11];
-    }
-
-    GLfloat mvp[16] = {};
-    GLfloat modelView[16] = {};
-    GLfloat projection[16] = {};
-    GLfloat normal[9] = {};
-
-    // Read the standard matrices separately and calculate MVP = Projection * ModelView.
-    glGetFloatv(GL_MODELVIEW_MATRIX, modelView);
-    glGetFloatv(GL_PROJECTION_MATRIX, projection);
-    multiplyMat4ColumnMajor(mvp, projection, modelView);
-    getNormalMatrixFromModelView(normal);
-
     pglUseProgram(gSkinProgram);
     const GLuint texId = m.tex ? m.tex : G.manualTexture;
-    const bool textured=texId && m.uvVbo && skinUniform1i;
-    if(skinUniform1i){skinUniform1i(gSkinTextureLoc,0);skinUniform1i(gSkinTexturedLoc,textured?1:0);}
-    if(textured)glBindTexture(GL_TEXTURE_2D,texId);
-    pglUniformMatrix4fv(gSkinMvpLoc, 1, GL_FALSE, mvp);
-    pglUniformMatrix3fv(gSkinNormalLoc, 1, GL_FALSE, normal);
+    const bool textured = !wireframe && texId && m.uvVbo && skinUniform1i;
+    if (skinUniform1i) {
+        skinUniform1i(gSkinTextureLoc, 0);
+        skinUniform1i(gSkinTexturedLoc, textured ? 1 : 0);
+        if (gSkinWireframeLoc >= 0) skinUniform1i(gSkinWireframeLoc, wireframe ? 1 : 0);
+    }
+    if (textured)glBindTexture(GL_TEXTURE_2D, texId);
+    pglUniformMatrix4fv(gSkinMvpLoc, 1, GL_FALSE, gSkinMvp);
+    pglUniformMatrix3fv(gSkinNormalLoc, 1, GL_FALSE, gSkinNormal);
 
-    pglBindBuffer(GL_UNIFORM_BUFFER_, gSkinUbo);
-    pglBufferSubData(GL_UNIFORM_BUFFER_, 0,
-        (GLsizeiptrLocal)(boneCount * 12 * sizeof(float)), gGpuBoneRows);
-    pglBindBufferBase(GL_UNIFORM_BUFFER_, 0, gSkinUbo);
+    // Bone matrices: per-mesh UBO, uploaded only when the pose changed since the last upload
+    // (orbiting / zooming a paused or cached character uploads nothing).
+    const size_t boneBytes = boneCount * 12 * sizeof(float);
+    const GLuint ubo = m.ubo ? m.ubo : gSkinUbo;
+    pglBindBuffer(GL_UNIFORM_BUFFER_, ubo);
+    if (ubo == gSkinUbo || m.uboShadow.size() != m.boneM.size() ||
+        std::memcmp(m.uboShadow.data(), m.boneM.data(), boneBytes) != 0) {
+        // 3-column + translation matrices -> three vec4 rows per bone (std140 block layout)
+        for (size_t b = 0; b < boneCount; ++b) {
+            const float* M = m.boneM.data() + b * 12;
+            float* R = gGpuBoneRows + b * 12;
+            R[0] = M[0]; R[1] = M[3]; R[2] = M[6]; R[3] = M[9];
+            R[4] = M[1]; R[5] = M[4]; R[6] = M[7]; R[7] = M[10];
+            R[8] = M[2]; R[9] = M[5]; R[10] = M[8]; R[11] = M[11];
+        }
+        pglBufferSubData(GL_UNIFORM_BUFFER_, 0, (GLsizeiptrLocal)boneBytes, gGpuBoneRows);
+        if (ubo != gSkinUbo) m.uboShadow = m.boneM;
+    }
+    pglBindBufferBase(GL_UNIFORM_BUFFER_, 0, ubo);
 
     pglBindBuffer(GL_ARRAY_BUFFER, m.vbo);
     pglEnableVertexAttribArray(0);
     pglEnableVertexAttribArray(1);
     pglEnableVertexAttribArray(2);
     pglVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), (const void*)offsetof(Vtx, p));
-    pglVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), (const void*)offsetof(Vtx, n));
+    pglVertexAttribPointer(1, 3, GL_BYTE, GL_TRUE, sizeof(Vtx), (const void*)offsetof(Vtx, n));
     pglVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vtx), (const void*)offsetof(Vtx, c));
 
-    if(textured){pglBindBuffer(GL_ARRAY_BUFFER,m.uvVbo);pglEnableVertexAttribArray(5);pglVertexAttribPointer(5,2,GL_FLOAT,GL_FALSE,0,(const void*)0);}
+    if (textured) { pglBindBuffer(GL_ARRAY_BUFFER, m.uvVbo); pglEnableVertexAttribArray(5); pglVertexAttribPointer(5, 2, GL_FLOAT, GL_FALSE, 0, (const void*)0); }
     pglBindBuffer(GL_ARRAY_BUFFER, m.skinVbo);
     pglEnableVertexAttribArray(3);
     pglEnableVertexAttribArray(4);
@@ -2251,12 +2509,13 @@ static void drawGpuSkinnedMesh(Mesh& m) {
     if (m.nonIndexed) {
         pglBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
         glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m.drawCount);
-    } else {
+    }
+    else {
         pglBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
         glDrawElements(GL_TRIANGLES, (GLsizei)m.idxCount, GL_UNSIGNED_INT, (const void*)0);
     }
 
-    if(textured){pglDisableVertexAttribArray(5);glBindTexture(GL_TEXTURE_2D,0);}
+    if (textured) { pglDisableVertexAttribArray(5); glBindTexture(GL_TEXTURE_2D, 0); }
     pglDisableVertexAttribArray(4);
     pglDisableVertexAttribArray(3);
     pglDisableVertexAttribArray(2);
@@ -2282,19 +2541,19 @@ static constexpr GLenum FX_CLAMP_TO_EDGE = 0x812F;
 static constexpr GLenum FX_MAX_RENDERBUFFER_SIZE = 0x84E8;
 static constexpr GLenum FX_TEXTURE0 = 0x84C0;
 
-static void (APIENTRY *fxGenFramebuffers)(GLsizei, GLuint*) = nullptr;
-static void (APIENTRY *fxDeleteFramebuffers)(GLsizei, const GLuint*) = nullptr;
-static void (APIENTRY *fxBindFramebuffer)(GLenum, GLuint) = nullptr;
-static GLenum (APIENTRY *fxCheckFramebufferStatus)(GLenum) = nullptr;
-static void (APIENTRY *fxFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint) = nullptr;
-static void (APIENTRY *fxGenRenderbuffers)(GLsizei, GLuint*) = nullptr;
-static void (APIENTRY *fxDeleteRenderbuffers)(GLsizei, const GLuint*) = nullptr;
-static void (APIENTRY *fxBindRenderbuffer)(GLenum, GLuint) = nullptr;
-static void (APIENTRY *fxRenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei) = nullptr;
-static void (APIENTRY *fxFramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint) = nullptr;
-static void (APIENTRY *fxActiveTexture)(GLenum) = nullptr;
-static void (APIENTRY *fxUniform1i)(GLint, GLint) = nullptr;
-static void (APIENTRY *fxUniform2f)(GLint, GLfloat, GLfloat) = nullptr;
+static void (APIENTRY* fxGenFramebuffers)(GLsizei, GLuint*) = nullptr;
+static void (APIENTRY* fxDeleteFramebuffers)(GLsizei, const GLuint*) = nullptr;
+static void (APIENTRY* fxBindFramebuffer)(GLenum, GLuint) = nullptr;
+static GLenum(APIENTRY* fxCheckFramebufferStatus)(GLenum) = nullptr;
+static void (APIENTRY* fxFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint) = nullptr;
+static void (APIENTRY* fxGenRenderbuffers)(GLsizei, GLuint*) = nullptr;
+static void (APIENTRY* fxDeleteRenderbuffers)(GLsizei, const GLuint*) = nullptr;
+static void (APIENTRY* fxBindRenderbuffer)(GLenum, GLuint) = nullptr;
+static void (APIENTRY* fxRenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei) = nullptr;
+static void (APIENTRY* fxFramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint) = nullptr;
+static void (APIENTRY* fxActiveTexture)(GLenum) = nullptr;
+static void (APIENTRY* fxUniform1i)(GLint, GLint) = nullptr;
+static void (APIENTRY* fxUniform2f)(GLint, GLfloat, GLfloat) = nullptr;
 
 static struct {
     bool enabled = true;
@@ -2432,7 +2691,7 @@ static void initFxaa() {
         if (FX.sceneLoc < 0 || FX.inverseSizeLoc < 0) shutdownFxaa();
     }
     OutputDebugStringA(FX.program ? "[OnePeek3D] FXAA shader ready (F2 toggles AA); MSAA OFF.\n"
-                                  : "[OnePeek3D] FXAA unavailable: shader initialization failed. AA OFF.\n");
+        : "[OnePeek3D] FXAA unavailable: shader initialization failed. AA OFF.\n");
 }
 
 static bool beginFxaaScene(int w, int h) {
@@ -2520,12 +2779,12 @@ static void toggleFxaa() {
 }
 
 static void beginPlanarUV(const Mesh& m) {
-    int ax[3]={0,1,2};std::sort(ax,ax+3,[&](int a,int b){return m.hi[a]-m.lo[a]>m.hi[b]-m.lo[b];});
-    GLfloat plane[2][4]={};for(int i=0;i<2;++i){float d=std::max(m.hi[ax[i]]-m.lo[ax[i]],1e-20f);plane[i][ax[i]]=1.f/d;plane[i][3]=-m.lo[ax[i]]/d;}
-    glTexGeni(GL_S,GL_TEXTURE_GEN_MODE,GL_OBJECT_LINEAR);glTexGeni(GL_T,GL_TEXTURE_GEN_MODE,GL_OBJECT_LINEAR);
-    glTexGenfv(GL_S,GL_OBJECT_PLANE,plane[0]);glTexGenfv(GL_T,GL_OBJECT_PLANE,plane[1]);glEnable(GL_TEXTURE_GEN_S);glEnable(GL_TEXTURE_GEN_T);
+    int ax[3] = { 0,1,2 }; std::sort(ax, ax + 3, [&](int a, int b) {return m.hi[a] - m.lo[a] > m.hi[b] - m.lo[b]; });
+    GLfloat plane[2][4] = {}; for (int i = 0; i < 2; ++i) { float d = std::max(m.hi[ax[i]] - m.lo[ax[i]], 1e-20f); plane[i][ax[i]] = 1.f / d; plane[i][3] = -m.lo[ax[i]] / d; }
+    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR); glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+    glTexGenfv(GL_S, GL_OBJECT_PLANE, plane[0]); glTexGenfv(GL_T, GL_OBJECT_PLANE, plane[1]); glEnable(GL_TEXTURE_GEN_S); glEnable(GL_TEXTURE_GEN_T);
 }
-static void endPlanarUV(){glDisable(GL_TEXTURE_GEN_S);glDisable(GL_TEXTURE_GEN_T);}
+static void endPlanarUV() { glDisable(GL_TEXTURE_GEN_S); glDisable(GL_TEXTURE_GEN_T); }
 static void render() {
     int w, h;
     glfwGetFramebufferSize(G.win, &w, &h);
@@ -2548,7 +2807,8 @@ static void render() {
     if (c.ortho) {
         float hh = c.dist * th, hw = hh * asp;
         glOrtho(-hw, hw, -hh, hh, -zf, zf);
-    } else {
+    }
+    else {
         float t = zn * th;
         glFrustum(-t * asp, t * asp, -t, t, zn, zf);
     }
@@ -2569,7 +2829,8 @@ static void render() {
 
     drawGridAndAxes();
     glPushMatrix();
-    glTranslatef(-G.pivot[0],-G.pivot[1],-G.pivot[2]);
+    glTranslatef(-G.pivot[0], -G.pivot[1], -G.pivot[2]);
+    computeSkinFrameMatrices(c, zn, zf, th, asp);
 
     glEnable(GL_LIGHTING);
     glEnable(GL_LIGHT0);
@@ -2583,42 +2844,46 @@ static void render() {
         const GLuint texId = m.tex ? m.tex : G.manualTexture;
         if (m.skinned && m.gpuSkinned) {
             drawGpuSkinnedMesh(m);
-        } else if (m.skinned) {
-            bool tex=texId&&m.hasUV&&!m.uv.empty();
-            if(tex){glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,texId);glTexEnvi(GL_TEXTURE_ENV,GL_TEXTURE_ENV_MODE,GL_MODULATE);}
-            drawVerts(m.out.data(), m.idx.data(), m.idx.size(), m.nonIndexed, m.drawCount,m.uv.empty()?nullptr:m.uv[0].data(),tex);
-            if(tex){glDisable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,0);}
-        } else if (m.vbo && (m.ibo || m.nonIndexed)) {
+        }
+        else if (m.skinned) {
+            bool tex = texId && m.hasUV && !m.uv.empty();
+            if (tex) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, texId); glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE); }
+            drawVerts(m.out.data(), m.idx.data(), m.idx.size(), m.nonIndexed, m.drawCount, m.uv.empty() ? nullptr : m.uv[0].data(), tex);
+            if (tex) { glDisable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, 0); }
+        }
+        else if (m.vbo && (m.ibo || m.nonIndexed)) {
             glPushMatrix();
             if (m.nodeId >= 0) glMultMatrixf(m.nodeM);
             pglBindBuffer(GL_ARRAY_BUFFER, m.vbo);
             if (!m.nonIndexed) pglBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
             glEnableClientState(GL_VERTEX_ARRAY);
             glEnableClientState(GL_NORMAL_ARRAY);
-            const bool tex=texId&&(m.uvVbo||m.projectUV);
-            if(tex){glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,texId);glTexEnvi(GL_TEXTURE_ENV,GL_TEXTURE_ENV_MODE,GL_MODULATE);glColor4ub(255,255,255,255);}else glEnableClientState(GL_COLOR_ARRAY);
+            const bool tex = texId && (m.uvVbo || m.projectUV);
+            if (tex) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, texId); glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE); glColor4ub(255, 255, 255, 255); }
+            else glEnableClientState(GL_COLOR_ARRAY);
             glVertexPointer(3, GL_FLOAT, sizeof(Vtx), (const void*)offsetof(Vtx, p));
-            glNormalPointer(GL_FLOAT, sizeof(Vtx), (const void*)offsetof(Vtx, n));
+            glNormalPointer(GL_BYTE, sizeof(Vtx), (const void*)offsetof(Vtx, n));
             glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vtx), (const void*)offsetof(Vtx, c));
-            if(tex&&m.uvVbo){pglBindBuffer(GL_ARRAY_BUFFER,m.uvVbo);glEnableClientState(GL_TEXTURE_COORD_ARRAY);glTexCoordPointer(2,GL_FLOAT,0,(const void*)0);}
-            if(tex&&m.projectUV)beginPlanarUV(m);
+            if (tex && m.uvVbo) { pglBindBuffer(GL_ARRAY_BUFFER, m.uvVbo); glEnableClientState(GL_TEXTURE_COORD_ARRAY); glTexCoordPointer(2, GL_FLOAT, 0, (const void*)0); }
+            if (tex && m.projectUV)beginPlanarUV(m);
             if (m.nonIndexed) glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m.drawCount);
             else glDrawElements(GL_TRIANGLES, (GLsizei)m.idxCount, GL_UNSIGNED_INT, (const void*)0);
-            if(tex){if(m.projectUV)endPlanarUV();glDisableClientState(GL_TEXTURE_COORD_ARRAY);glDisable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,0);}
+            if (tex) { if (m.projectUV)endPlanarUV(); glDisableClientState(GL_TEXTURE_COORD_ARRAY); glDisable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, 0); }
             glDisableClientState(GL_COLOR_ARRAY);
             glDisableClientState(GL_NORMAL_ARRAY);
             glDisableClientState(GL_VERTEX_ARRAY);
             pglBindBuffer(GL_ARRAY_BUFFER, 0);
             pglBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
             glPopMatrix();
-        } else if (m.list) {
+        }
+        else if (m.list) {
             glPushMatrix();
             if (m.nodeId >= 0) glMultMatrixf(m.nodeM);
-            bool tex=texId&&m.hasUV;
-            if(tex){glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,texId);glTexEnvi(GL_TEXTURE_ENV,GL_TEXTURE_ENV_MODE,GL_MODULATE);}
-            if(tex&&m.projectUV)beginPlanarUV(m);
+            bool tex = texId && m.hasUV;
+            if (tex) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, texId); glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE); }
+            if (tex && m.projectUV)beginPlanarUV(m);
             glCallList(m.list);
-            if(tex){if(m.projectUV)endPlanarUV();glDisable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,0);}
+            if (tex) { if (m.projectUV)endPlanarUV(); glDisable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, 0); }
             glPopMatrix();
         }
     }
@@ -2626,6 +2891,48 @@ static void render() {
     glDisable(GL_NORMALIZE);
     glDisable(GL_COLOR_MATERIAL);
     glDisable(GL_LIGHTING);
+
+    if (G.showEdges) {
+        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        glLineWidth(1.f);
+        glColor4ub(22, 25, 32, 255);
+        for (auto& m : G.meshes) {
+            if (m.skinned && m.gpuSkinned) {
+                drawGpuSkinnedMesh(m, true);
+            }
+            else if (m.skinned) {
+                const size_t count = m.nonIndexed ? m.drawCount : m.idx.size();
+                if (!m.out.empty() && count > 0 && count <= (size_t)INT32_MAX) {
+                    glEnableClientState(GL_VERTEX_ARRAY);
+                    glVertexPointer(3, GL_FLOAT, sizeof(Vtx), m.out[0].p);
+                    if (m.nonIndexed) glDrawArrays(GL_TRIANGLES, 0, (GLsizei)count);
+                    else if (!m.idx.empty()) glDrawElements(GL_TRIANGLES, (GLsizei)count, GL_UNSIGNED_INT, m.idx.data());
+                    glDisableClientState(GL_VERTEX_ARRAY);
+                }
+            }
+            else if (m.vbo && (m.ibo || m.nonIndexed)) {
+                glPushMatrix();
+                if (m.nodeId >= 0) glMultMatrixf(m.nodeM);
+                pglBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+                if (!m.nonIndexed) pglBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
+                glEnableClientState(GL_VERTEX_ARRAY);
+                glVertexPointer(3, GL_FLOAT, sizeof(Vtx), (const void*)offsetof(Vtx, p));
+                if (m.nonIndexed) glDrawArrays(GL_TRIANGLES, 0, (GLsizei)m.drawCount);
+                else glDrawElements(GL_TRIANGLES, (GLsizei)m.idxCount, GL_UNSIGNED_INT, (const void*)0);
+                glDisableClientState(GL_VERTEX_ARRAY);
+                pglBindBuffer(GL_ARRAY_BUFFER, 0);
+                pglBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+                glPopMatrix();
+            }
+            else if (m.list) {
+                glPushMatrix();
+                if (m.nodeId >= 0) glMultMatrixf(m.nodeM);
+                glCallList(m.list);
+                glPopMatrix();
+            }
+        }
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    }
 
     if (G.showArm) drawArmature();
     glPopMatrix();
@@ -2653,13 +2960,14 @@ static void render() {
             std::string vertsStr = formatCount(G.verts, compact);
             char b[160];
             snprintf(b, sizeof(b), "Tris %s  Verts %s  %s%s", trisStr.c_str(), vertsStr.c_str(),
-                     G.cam.ortho ? "Ortho" : "Persp", G.boneNode.empty() ? "" : (G.showArm ? "  Armature ON" : "  Armature OFF"));
+                G.cam.ortho ? "Ortho" : "Persp", G.boneNode.empty() ? "" : (G.showArm ? "  Armature ON" : "  Armature OFF"));
             drawText(M, y, b, 150, 155, 165); y += 12 * S;
         }
-    } else {
+    }
+    else {
         drawText(M, y, "Drop FBX / OBJ / STL / glTF / GLB here", 235, 235, 240); y += 12 * S;
     }
-    if (G.infoMode != 0 && !G.textureName.empty()) {drawText(M,y,"Texture: "+G.textureName,175,185,195);y+=12*S;}
+    if (G.infoMode != 0 && !G.textureName.empty()) { drawText(M, y, "Texture: " + G.textureName, 175, 185, 195); y += 12 * S; }
     if (!G.status.empty()) drawText(M, y, G.status, 255, 110, 110);
 
     // animation selector (bottom-right)
@@ -2680,17 +2988,18 @@ static void render() {
             }
         }
         int frame = std::max(G.lastFrame, 0);
-        if(G.timelineVisible){float f=a.frames>1?float(frame)/float(a.frames-1):0;f=std::clamp(f,0.f,1.f);
-            rectFill(L.tx,L.ty,L.tw,L.th,44,47,56,245);
-            rectFill(L.tx,L.ty,L.tw*f,L.th,70,132,205,245);
-            if(a.frames>1&&L.tw/(a.frames-1)*5.f>=2.f){
-                for(int k=5;k<a.frames-1;k+=5){
-                    float tx=L.tx+L.tw*(float(k)/float(a.frames-1));
-                    rectFill(tx,L.ty+L.th*0.55f,1.f,L.th*0.45f,220,228,240,95);
+        if (G.timelineVisible) {
+            float f = a.frames > 1 ? float(frame) / float(a.frames - 1) : 0; f = std::clamp(f, 0.f, 1.f);
+            rectFill(L.tx, L.ty, L.tw, L.th, 44, 47, 56, 245);
+            rectFill(L.tx, L.ty, L.tw * f, L.th, 70, 132, 205, 245);
+            if (a.frames > 1 && L.tw / (a.frames - 1) * 5.f >= 2.f) {
+                for (int k = 5; k < a.frames - 1; k += 5) {
+                    float tx = L.tx + L.tw * (float(k) / float(a.frames - 1));
+                    rectFill(tx, L.ty + L.th * 0.55f, 1.f, L.th * 0.45f, 220, 228, 240, 95);
                 }
             }
-            rectFill(L.tx+std::min(std::max(0.f,L.tw-3*S),L.tw*f),L.ty,3*S,L.th,230,235,245,255);
-            char t[96];snprintf(t,sizeof(t),"%d / %d   %.2fs",frame+1,a.frames,std::min(a.t1-a.t0,frame/G.fps));drawText(L.tx+4*S,L.ty+3*S,t,245,245,250);
+            rectFill(L.tx + std::min(std::max(0.f, L.tw - 3 * S), L.tw * f), L.ty, 3 * S, L.th, 230, 235, 245, 255);
+            char t[96]; snprintf(t, sizeof(t), "%d / %d   %.2fs", frame + 1, a.frames, std::min(a.t1 - a.t0, frame / G.fps)); drawText(L.tx + 4 * S, L.ty + 3 * S, t, 245, 245, 250);
         }
         char fb[96];
         snprintf(fb, sizeof(fb), "Frame %d / %d  %.1fx  %s", frame + 1, a.frames, G.animSpeed, G.playing ? "Playing" : "Paused");
@@ -2720,15 +3029,16 @@ static void numView(int k) {
     if (G.lastNum == k) {          // pressed twice -> back to previous view
         G.cam = G.prevCam;
         G.lastNum = -1;
-    } else {
+    }
+    else {
         G.prevCam = G.cam;
         switch (k) {
-            case 1: G.cam.yaw = 0;   G.cam.pitch = 0;  break;   // front
-            case 2: G.cam.yaw = 0;   G.cam.pitch = 90; break;   // top
-            case 3: G.cam.yaw = 90;  G.cam.pitch = 0;  break;   // right
-            case 4: G.cam.yaw = -90; G.cam.pitch = 0;  break;   // left
-            case 5: G.cam.ortho = !G.cam.ortho;        break;
-            case 0: G.cam = G.defCam;                  break;
+        case 1: G.cam.yaw = 0;   G.cam.pitch = 0;  break;   // front
+        case 2: G.cam.yaw = 0;   G.cam.pitch = 90; break;   // top
+        case 3: G.cam.yaw = 90;  G.cam.pitch = 0;  break;   // right
+        case 4: G.cam.yaw = -90; G.cam.pitch = 0;  break;   // left
+        case 5: G.cam.ortho = !G.cam.ortho;        break;
+        case 0: G.cam = G.defCam;                  break;
         }
         G.lastNum = k;
     }
@@ -2749,7 +3059,7 @@ static void fitView(bool initialBounds) {
     std::vector<Pt> pts;
     float vxmin = 1e30f, vxmax = -1e30f, vymin = 1e30f, vymax = -1e30f;
     auto pushPt = [&](float x, float y, float z) {
-        x-=G.pivot[0];y-=G.pivot[1];z-=G.pivot[2];
+        x -= G.pivot[0]; y -= G.pivot[1]; z -= G.pivot[2];
         float x1 = x * cy + z * sy;
         float z1 = -x * sy + z * cy;
         float vy = y * cp - z1 * sp;
@@ -2757,21 +3067,22 @@ static void fitView(bool initialBounds) {
         vxmin = std::min(vxmin, x1); vxmax = std::max(vxmax, x1);
         vymin = std::min(vymin, vy); vymax = std::max(vymax, vy);
         pts.push_back({ x1, vy, vz });
-    };
+        };
 
-    if(initialBounds){for(int i=0;i<8;++i)pushPt((i&1)?G.boundsMax[0]:G.boundsMin[0],(i&2)?G.boundsMax[1]:G.boundsMin[1],(i&4)?G.boundsMax[2]:G.boundsMin[2]);}
+    if (initialBounds) { for (int i = 0; i < 8; ++i)pushPt((i & 1) ? G.boundsMax[0] : G.boundsMin[0], (i & 2) ? G.boundsMax[1] : G.boundsMin[1], (i & 4) ? G.boundsMax[2] : G.boundsMin[2]); }
     else     for (const auto& m : G.meshes) {
         if (m.skinned && !m.gpuSkinned) {
             for (const auto& v : m.out) pushPt(v.p[0], v.p[1], v.p[2]);
-        } else if (m.hasBounds) {
+        }
+        else if (m.hasBounds) {
             const float* M = m.nodeM;
             for (int c = 0; c < 8; c++) {
                 float x = (c & 1) ? m.hi[0] : m.lo[0];
                 float y = (c & 2) ? m.hi[1] : m.lo[1];
                 float z = (c & 4) ? m.hi[2] : m.lo[2];
                 pushPt(M[0] * x + M[4] * y + M[8] * z + M[12],
-                       M[1] * x + M[5] * y + M[9] * z + M[13],
-                       M[2] * x + M[6] * y + M[10] * z + M[14]);
+                    M[1] * x + M[5] * y + M[9] * z + M[13],
+                    M[2] * x + M[6] * y + M[10] * z + M[14]);
             }
         }
     }
@@ -2789,7 +3100,8 @@ static void fitView(bool initialBounds) {
         float hx = 0.5f * (vxmax - vxmin) * pad;
         float hy = 0.5f * (vymax - vymin) * pad;
         G.cam.dist = std::max(0.01f, std::min(5000.f, std::max(hy / th, hx / (th * asp))));
-    } else {
+    }
+    else {
         float req = 0.01f;
         for (const auto& p : pts) {
             float dx = std::fabs(p.vx + G.cam.px) * pad;
@@ -2801,18 +3113,18 @@ static void fitView(bool initialBounds) {
     G.dirty = true;
 }
 
-static void applyPivot(bool bottomCenter){G.bottomPivot=bottomCenter;if(G.meshes.empty())return;for(int i=0;i<3;++i)G.pivot[i]=G.bottomPivot?G.bottom[i]:0;Cam old=G.cam;G.cam=Cam();fitView(true);G.defCam=G.cam;G.cam=old;fitView(true);G.dirty=true;OutputDebugStringA(G.bottomPivot?"[OnePeek3D] Pivot: bottom center\n":"[OnePeek3D] Pivot: original origin\n");}
-static void togglePivot(){applyPivot(!G.bottomPivot);}
-static void seekTimeline(double px){if(G.curAnim<0||G.anims.empty())return;auto& a=G.anims[G.curAnim];double f=std::clamp((px-L.tx)/std::max(1.f,L.tw),0.0,1.0);int frame=int(std::llround(f*(a.frames-1)));G.animTime=frame/G.fps;G.lastT=glfwGetTime();updateAnim();G.dirty=true;}
-static void seekFrame(int targetFrame){
-    if(G.curAnim<0||G.anims.empty())return;
-    const Anim& a=G.anims[G.curAnim];
-    if(!G.timelineVisible)G.timelineVisible=true;
-    int f=std::clamp(targetFrame,0,std::max(0,a.frames-1));
-    G.animTime=f/G.fps;
-    G.lastT=glfwGetTime();
+static void applyPivot(bool bottomCenter) { G.bottomPivot = bottomCenter; if (G.meshes.empty())return; for (int i = 0; i < 3; ++i)G.pivot[i] = G.bottomPivot ? G.bottom[i] : 0; Cam old = G.cam; G.cam = Cam(); fitView(true); G.defCam = G.cam; G.cam = old; fitView(true); G.dirty = true; OutputDebugStringA(G.bottomPivot ? "[OnePeek3D] Pivot: bottom center\n" : "[OnePeek3D] Pivot: original origin\n"); }
+static void togglePivot() { applyPivot(!G.bottomPivot); }
+static void seekTimeline(double px) { if (G.curAnim < 0 || G.anims.empty())return; auto& a = G.anims[G.curAnim]; double f = std::clamp((px - L.tx) / std::max(1.f, L.tw), 0.0, 1.0); int frame = int(std::llround(f * (a.frames - 1))); G.animTime = frame / G.fps; G.lastT = glfwGetTime(); updateAnim(); G.dirty = true; }
+static void seekFrame(int targetFrame) {
+    if (G.curAnim < 0 || G.anims.empty())return;
+    const Anim& a = G.anims[G.curAnim];
+    if (!G.timelineVisible)G.timelineVisible = true;
+    int f = std::clamp(targetFrame, 0, std::max(0, a.frames - 1));
+    G.animTime = f / G.fps;
+    G.lastT = glfwGetTime();
     updateAnim();
-    G.dirty=true;
+    G.dirty = true;
 }
 static void onKey(GLFWwindow*, int key, int, int action, int mods) {
     if (action == GLFW_REPEAT) {
@@ -2824,60 +3136,63 @@ static void onKey(GLFWwindow*, int key, int, int action, int mods) {
     }
     if (action != GLFW_PRESS) return;
     switch (key) {
-        case GLFW_KEY_KP_0: numView(0); break;
-        case GLFW_KEY_KP_1: numView(1); break;
-        case GLFW_KEY_KP_2: numView(2); break;
-        case GLFW_KEY_KP_3: numView(3); break;
-        case GLFW_KEY_KP_4: numView(4); break;
-        case GLFW_KEY_KP_5: numView(5); break;
-        case GLFW_KEY_HOME: fitView(); break;
-        case GLFW_KEY_F2: toggleFxaa(); G.dirty = true; break;
-        case GLFW_KEY_P: togglePivot(); break;
-        case GLFW_KEY_T: if(mods&GLFW_MOD_SHIFT)clearTexture();else triggerTextureLoad();G.lastT=glfwGetTime();break;
-        case GLFW_KEY_I:
-            G.infoMode = (G.infoMode + 1) % 3; G.dirty = true;
-            break;
-        case GLFW_KEY_A:
-            if (mods & GLFW_MOD_SHIFT) { G.showArm = !G.showArm; G.dirty = true; }
-            break;
-        case GLFW_KEY_SPACE:
-            if (!G.anims.empty()) { G.playing = !G.playing; if(G.playing&&!G.timelineVisible){G.timelineVisible=true;G.lastFrame=-1;updateAnim();} G.lastT = glfwGetTime(); G.dirty = true; }
-            break;
-        case GLFW_KEY_LEFT:
-            if (!G.anims.empty() && G.curAnim >= 0) seekFrame(std::max(G.lastFrame, 0) - 1);
-            break;
-        case GLFW_KEY_RIGHT:
-            if (!G.anims.empty() && G.curAnim >= 0) seekFrame(std::max(G.lastFrame, 0) + 1);
-            break;
-        case GLFW_KEY_UP:
-            if (!G.anims.empty() && G.curAnim >= 0) seekFrame(0);
-            break;
-        case GLFW_KEY_DOWN:
-            if (!G.anims.empty() && G.curAnim >= 0) seekFrame(G.anims[G.curAnim].frames - 1);
-            break;
-        case GLFW_KEY_COMMA:
-            G.animSpeed = std::max(0.1, std::round((G.animSpeed - 0.1) * 10.0) / 10.0); G.dirty = true;
-            break;
-        case GLFW_KEY_PERIOD:
-            G.animSpeed = std::min(10.0, std::round((G.animSpeed + 0.1) * 10.0) / 10.0); G.dirty = true;
-            break;
-        case GLFW_KEY_SLASH:
-            G.animSpeed = 1.0; G.dirty = true;
-            break;
-        case GLFW_KEY_GRAVE_ACCENT:
-        case GLFW_KEY_H:
-            G.showHelp = !G.showHelp;
-            if (G.showHelp) G.showOptions = false;
-            G.dirty = true;
-            break;
-        case GLFW_KEY_O:
-            G.showOptions = !G.showOptions;
-            if (G.showOptions) G.showHelp = false;
-            G.dirty = true;
-            break;
-        case GLFW_KEY_ESCAPE:
-            if (G.showOptions || G.showHelp) { G.showOptions = G.showHelp = false; G.dirty = true; }
-            break;
+    case GLFW_KEY_KP_0: numView(0); break;
+    case GLFW_KEY_KP_1: numView(1); break;
+    case GLFW_KEY_KP_2: numView(2); break;
+    case GLFW_KEY_KP_3: numView(3); break;
+    case GLFW_KEY_KP_4: numView(4); break;
+    case GLFW_KEY_KP_5: numView(5); break;
+    case GLFW_KEY_HOME: fitView(); break;
+    case GLFW_KEY_F2: toggleFxaa(); G.dirty = true; break;
+    case GLFW_KEY_P: togglePivot(); break;
+    case GLFW_KEY_T: if (mods & GLFW_MOD_SHIFT)clearTexture(); else triggerTextureLoad(); G.lastT = glfwGetTime(); break;
+    case GLFW_KEY_I:
+        G.infoMode = (G.infoMode + 1) % 3; G.dirty = true;
+        break;
+    case GLFW_KEY_A:
+        if (mods & GLFW_MOD_SHIFT) { G.showArm = !G.showArm; G.dirty = true; }
+        break;
+    case GLFW_KEY_E:
+        G.showEdges = !G.showEdges; G.dirty = true;
+        break;
+    case GLFW_KEY_SPACE:
+        if (!G.anims.empty()) { G.playing = !G.playing; if (G.playing && !G.timelineVisible) { G.timelineVisible = true; G.lastFrame = -1; updateAnim(); } G.lastT = glfwGetTime(); G.dirty = true; }
+        break;
+    case GLFW_KEY_LEFT:
+        if (!G.anims.empty() && G.curAnim >= 0) seekFrame(std::max(G.lastFrame, 0) - 1);
+        break;
+    case GLFW_KEY_RIGHT:
+        if (!G.anims.empty() && G.curAnim >= 0) seekFrame(std::max(G.lastFrame, 0) + 1);
+        break;
+    case GLFW_KEY_UP:
+        if (!G.anims.empty() && G.curAnim >= 0) seekFrame(0);
+        break;
+    case GLFW_KEY_DOWN:
+        if (!G.anims.empty() && G.curAnim >= 0) seekFrame(G.anims[G.curAnim].frames - 1);
+        break;
+    case GLFW_KEY_COMMA:
+        G.animSpeed = std::max(0.1, std::round((G.animSpeed - 0.1) * 10.0) / 10.0); G.dirty = true;
+        break;
+    case GLFW_KEY_PERIOD:
+        G.animSpeed = std::min(10.0, std::round((G.animSpeed + 0.1) * 10.0) / 10.0); G.dirty = true;
+        break;
+    case GLFW_KEY_SLASH:
+        G.animSpeed = 1.0; G.dirty = true;
+        break;
+    case GLFW_KEY_GRAVE_ACCENT:
+    case GLFW_KEY_F1:
+        G.showHelp = !G.showHelp;
+        if (G.showHelp) G.showOptions = false;
+        G.dirty = true;
+        break;
+    case GLFW_KEY_O:
+        G.showOptions = !G.showOptions;
+        if (G.showOptions) G.showHelp = false;
+        G.dirty = true;
+        break;
+    case GLFW_KEY_ESCAPE:
+        if (G.showOptions || G.showHelp) { G.showOptions = G.showHelp = false; G.dirty = true; }
+        break;
     }
 }
 
@@ -2886,17 +3201,27 @@ static bool optPress(double px, double py) {
     int w, h;
     glfwGetFramebufferSize(G.win, &w, &h);
     calcOptUI(w, h);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (inR(px, py, OL.x + OL.pad, OL.rowY[i], OL.rowW, OL.lh)) {
             if (i == 0) {
                 G.optAutoTexture = !G.optAutoTexture;
                 if (G.optAutoTexture && !G.meshes.empty() && !G.manualTexture && G.autoTextures.empty()) autoLoadTexture(true);
-            } else if (i == 1) {
+            }
+            else if (i == 1) {
                 G.optShowArmature = !G.optShowArmature;
                 G.showArm = G.optShowArmature;
-            } else {
+            }
+            else if (i == 2) {
                 G.optBottomCenter = !G.optBottomCenter;
                 applyPivot(G.optBottomCenter);
+            }
+            else {
+                G.optSaveWinSize = !G.optSaveWinSize;
+                if (G.optSaveWinSize && G.win) {
+                    int ww = 1024, wh = 768;
+                    glfwGetWindowSize(G.win, &ww, &wh);
+                    if (ww >= 320 && wh >= 240) { G.savedWinW = ww; G.savedWinH = wh; }
+                }
             }
             saveConfig();
             G.dirty = true;
@@ -2915,7 +3240,7 @@ static bool uiPress(double px, double py) {
     int w, h;
     glfwGetFramebufferSize(G.win, &w, &h);
     calcUI(w, h);
-    if(G.timelineVisible&&inR(px,py,L.tx,L.ty,L.tw,L.th)){G.scrubbing=true;G.resumeAfterScrub=G.playing;G.playing=false;G.rotating=false;seekTimeline(px);return true;}
+    if (G.timelineVisible && inR(px, py, L.tx, L.ty, L.tw, L.th)) { G.scrubbing = true; G.resumeAfterScrub = G.playing; G.playing = false; G.rotating = false; seekTimeline(px); return true; }
     if (inR(px, py, L.bx, L.by, L.bw, L.bh)) { G.listOpen = !G.listOpen; return true; }
     if (G.listOpen) {
         for (int i = 0; i < L.vis; i++)
@@ -2931,7 +3256,7 @@ static void onMouseButton(GLFWwindow* win, int button, int action, int) {
     glfwGetCursorPos(win, &x, &y);
     toFb(x, y, G.mx, G.my);
     G.lx = G.mx; G.ly = G.my;
-    if(button==GLFW_MOUSE_BUTTON_LEFT&&action==GLFW_RELEASE&&G.scrubbing){G.scrubbing=false;G.playing=G.resumeAfterScrub;G.lastT=glfwGetTime();G.dirty=true;return;}
+    if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_RELEASE && G.scrubbing) { G.scrubbing = false; G.playing = G.resumeAfterScrub; G.lastT = glfwGetTime(); G.dirty = true; return; }
     if (action == GLFW_PRESS) {
         if (button == GLFW_MOUSE_BUTTON_LEFT && optPress(G.mx, G.my)) { G.dirty = true; return; }
         if (button == GLFW_MOUSE_BUTTON_LEFT && uiPress(G.mx, G.my)) { G.dirty = true; return; }
@@ -2947,19 +3272,21 @@ static void onCursor(GLFWwindow*, double x, double y) {
     toFb(x, y, fx, fy);
     double dx = fx - G.lx, dy = fy - G.ly;
     G.lx = G.mx = fx; G.ly = G.my = fy;
-    if(G.scrubbing){seekTimeline(fx);return;}
+    if (G.scrubbing) { seekTimeline(fx); return; }
     if (G.rotating) {
         G.cam.yaw -= (float)dx * 0.15f;
         G.cam.pitch = std::max(-90.f, std::min(90.f, G.cam.pitch + (float)dy * 0.15f));
         G.dirty = true;
-    } else if (G.panning) {
+    }
+    else if (G.panning) {
         int fw, fh;
         glfwGetFramebufferSize(G.win, &fw, &fh);
         float upp = 2.f * G.cam.dist * tanf(FOV_DEG * D2R * 0.5f) / (float)std::max(fh, 1);
         G.cam.px += (float)dx * upp * 0.5f;
         G.cam.py -= (float)dy * upp * 0.5f;
         G.dirty = true;
-    } else if (G.listOpen || G.showOptions) G.dirty = true;
+    }
+    else if (G.listOpen || G.showOptions) G.dirty = true;
 }
 
 static void onScroll(GLFWwindow*, double, double dy) {
@@ -3020,6 +3347,9 @@ int main(int argc, char** argv) {
 #endif
 
     if (!glfwInit()) return 1;
+    loadConfig();
+    int initW = G.optSaveWinSize ? G.savedWinW : 1024;
+    int initH = G.optSaveWinSize ? G.savedWinH : 768;
     // Prefer a compatibility context with modern shader/UBO support. If the
     // driver cannot provide it, fall back to the original legacy context and
     // retain CPU skinning so the viewer remains usable.
@@ -3029,12 +3359,12 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_COMPAT_PROFILE);
-    GLFWwindow* win = glfwCreateWindow(1280, 800, "OnePeek 3D", nullptr, nullptr);
+    GLFWwindow* win = glfwCreateWindow(initW, initH, "OnePeek 3D", nullptr, nullptr);
     if (!win) {
         glfwDefaultWindowHints();
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
         glfwWindowHint(GLFW_SAMPLES, 0);
-        win = glfwCreateWindow(1280, 800, "OnePeek 3D", nullptr, nullptr);
+        win = glfwCreateWindow(initW, initH, "OnePeek 3D", nullptr, nullptr);
     }
     if (!win) { glfwTerminate(); return 1; }
 #ifdef _WIN32
@@ -3051,10 +3381,10 @@ int main(int argc, char** argv) {
         POINT pt = {};
         GetCursorPos(&pt);
         HMONITOR hm = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
-                         : MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            : MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi = { sizeof(mi) };
         if (hm && GetMonitorInfoW(hm, &mi)) {
-            int ww = 1280, wh = 800;
+            int ww = initW, wh = initH;
             glfwGetWindowSize(win, &ww, &wh);
             int wx = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - ww) / 2;
             int wy = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - wh) / 2;
@@ -3079,10 +3409,10 @@ int main(int argc, char** argv) {
     glfwSetWindowRefreshCallback(win, onRefresh);
     glfwSetWindowFocusCallback(win, onFocus);
 
-    loadConfig();
     if (!path.empty()) loadFile(path);
 
     G.lastT = glfwGetTime();
+    bool hiResTimer = false;
     while (!glfwWindowShouldClose(win)) {
         double now = glfwGetTime();
         if (G.statusUntil > 0.0 && now >= G.statusUntil) {
@@ -3090,7 +3420,7 @@ int main(int argc, char** argv) {
             G.statusUntil = 0.0;
             G.dirty = true;
         }
-        if (G.playing && G.curAnim>=0) { G.animTime = std::fmod(G.animTime+std::max(0.0,now-G.lastT)*G.animSpeed,double(G.anims[G.curAnim].frames)/G.fps); updateAnim(); }
+        if (G.playing && G.curAnim >= 0) { G.animTime = std::fmod(G.animTime + std::max(0.0, now - G.lastT) * G.animSpeed, double(G.anims[G.curAnim].frames) / G.fps); updateAnim(); }
         G.lastT = now;
         if (G.dirty) {
             glfwPollEvents();
@@ -3112,12 +3442,34 @@ int main(int argc, char** argv) {
                 G.dirty = true;
             }
         }
-        if (G.playing) glfwWaitEventsTimeout(0.004);
+        // 1 ms system timer only while an animation plays (the default tick is ~15.6 ms), and sleep exactly
+        // until the next animation frame is due instead of waking up every 4 ms.
+        const bool animating = G.playing && G.curAnim >= 0 && G.curAnim < (int)G.anims.size();
+#ifdef _WIN32
+        if (animating != hiResTimer) { if (animating) timeBeginPeriod(1); else timeEndPeriod(1); hiResTimer = animating; }
+#endif
+        if (animating) {
+            const double fpos = G.animTime * G.fps;
+            const double wait = ((std::floor(fpos) + 1.0) - fpos) / (G.fps * std::max(0.1, G.animSpeed));
+            glfwWaitEventsTimeout(std::min(0.05, std::max(0.0005, wait)));
+        }
         else if (G.statusUntil > 0.0) glfwWaitEventsTimeout(std::max(0.01, std::min(0.1, G.statusUntil - glfwGetTime())));
         else glfwWaitEvents();
     }
+#ifdef _WIN32
+    if (hiResTimer) timeEndPeriod(1);
+#endif
+    if (G.optSaveWinSize && !glfwGetWindowAttrib(win, GLFW_ICONIFIED)) {
+        int ww = 1024, wh = 768;
+        glfwGetWindowSize(win, &ww, &wh);
+        if (ww >= 320 && wh >= 240) {
+            G.savedWinW = ww;
+            G.savedWinH = wh;
+            saveConfig();
+        }
+    }
     clearFont();
-    clearModel();
+    clearModel(true);
     shutdownFxaa();
     shutdownGpuSkinning();
     glfwTerminate();

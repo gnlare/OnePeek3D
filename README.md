@@ -16,7 +16,7 @@
 - **3D 모델**: `.fbx`, `.obj`, `.stl`, `.gltf`, `.glb`
 - **텍스처**: `.png`, `.bmp`, `.jpg`, `.jpeg`, `.dds`
 
-> 단축키는 실행 후 `H` 또는 `~` 키로, 옵션은 `O` 키로 확인할 수 있습니다.
+> 단축키는 실행 후 `F1` 또는 `~` 키로, 옵션은 `O` 키로 확인할 수 있습니다.
 
 ---
 
@@ -36,4 +36,4 @@ Quickly open 3D files to inspect meshes, skeletons (armature), animations, and t
 - **3D Models**: `.fbx`, `.obj`, `.stl`, `.gltf`, `.glb`
 - **Textures**: `.png`, `.bmp`, `.jpg`, `.jpeg`, `.dds`
 
-> Press `H` or `~` for shortcuts, and `O` for options.
+> Press `F1` or `~` for shortcuts, and `O` for options.
